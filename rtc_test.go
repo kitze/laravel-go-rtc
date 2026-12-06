@@ -18,6 +18,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/crypt"
+	"go.laravel.com/web"
 
 	"github.com/kitze/laravel-go-rtc"
 )
@@ -637,4 +638,246 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc strin
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestAuthorizeStreamAndICEServersHooks(t *testing.T) {
+	t.Parallel()
+
+	svc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.RoutePrefix = "/rtc"
+		cfg.AuthorizeICEServers = func(r *web.Request) error {
+			if r.Header.Get("X-Auth-User") == "" {
+				return errors.New("unauthenticated")
+			}
+			return nil
+		}
+		cfg.AuthorizeStream = func(r *web.Request, roomID, _ string) (string, error) {
+			uid := r.Header.Get("X-Auth-User")
+			if uid == "" || roomID != "allowed-room" {
+				return "", errors.New("forbidden")
+			}
+			return uid, nil
+		}
+	})
+	defer svc.Close()
+
+	env := newTestEnv(nil)
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{svc},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	// Unauthenticated /ice-servers -> 403.
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/rtc/ice-servers", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthed /ice-servers status = %d, want 403", rec.Code)
+	}
+
+	// Authenticated /ice-servers -> 200.
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/rtc/ice-servers", nil)
+	reqOK.Header.Set("X-Auth-User", "alice")
+	app.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("authed /ice-servers status = %d, want 200", recOK.Code)
+	}
+
+	// Unauthorized room -> 403 even if query ?userId=victim is supplied.
+	recStreamDenied := httptest.NewRecorder()
+	reqDenied := httptest.NewRequest(http.MethodGet, "/api/rtc/rooms/secret-room/stream?userId=victim", nil)
+	reqDenied.Header.Set("X-Auth-User", "attacker")
+	app.ServeHTTP(recStreamDenied, reqDenied)
+	if recStreamDenied.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized room stream status = %d, want 403", recStreamDenied.Code)
+	}
+
+	// Authorized room ignores spoofed ?userId=victim and streams only for authenticated user ("alice").
+	_, _ = svc.Relay.SendSignal("allowed-room", rtc.Signal{
+		FromID: "bob", ToID: "victim", Kind: rtc.SignalOffer, Payload: json.RawMessage(`{"secret":"for-victim"}`),
+	})
+	_, _ = svc.Relay.SendSignal("allowed-room", rtc.Signal{
+		FromID: "bob", ToID: "alice", Kind: rtc.SignalOffer, Payload: json.RawMessage(`{"msg":"for-alice"}`),
+	})
+
+	srv := httptest.NewServer(app)
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/rtc/rooms/allowed-room/stream?userId=victim", nil)
+	req.Header.Set("X-Auth-User", "alice")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := make(chan string, 32)
+	go func() {
+		defer close(lines)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+	waitForLine(t, lines, func(l string) bool {
+		if strings.Contains(l, "for-victim") {
+			t.Errorf("leaked victim signal despite AuthorizeStream returning alice")
+		}
+		return strings.HasPrefix(l, "data:") && strings.Contains(l, "for-alice")
+	}, "alice signal")
+	cancel()
+	drainClosed(t, lines, 500*time.Millisecond)
+}
+
+func TestTURNCacheHalfTTLCapAndSingleFlight(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"iceServers":[{"urls":["turn:turn.cloudflare.com:3478"],"username":"u","credential":"p"}]}`))
+	}))
+	defer cfMock.Close()
+
+	client := rtc.NewTURNClient(rtc.TURNConfig{
+		TokenID:    "tok",
+		APIToken:   "sec",
+		BaseURL:    cfMock.URL,
+		TTLSeconds: 60,
+		CacheTTL:   60 * time.Second, // must be clamped to ttl/2 (30s)
+		Now:        clock.Now,
+	})
+
+	// 10 concurrent cache-miss callers must coalesce into 1 upstream fetch.
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := client.GenerateICEServers(context.Background())
+			if err != nil || res.Source != "cloudflare" {
+				t.Errorf("GenerateICEServers = (%+v, %v)", res, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("concurrent TURN upstream calls = %d, want 1 (single-flight)", got)
+	}
+
+	// Advancing 31s (> ttl/2 = 30s) must expire cache even though CacheTTL was 60s.
+	clock.Advance(31 * time.Second)
+	if _, err := client.GenerateICEServers(context.Background()); err != nil {
+		t.Fatalf("refresh GenerateICEServers: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls after ttl/2 elapsed = %d, want 2", got)
+	}
+}
+
+func TestRelaySeqMonotonicAcrossRoomRecreationSlowConsumerAndLimits(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+		cfg.SignalTTL = 5 * time.Minute
+		cfg.ParticipantTTL = 30 * time.Second
+		cfg.MaxPayloadBytes = 64
+		cfg.MaxRooms = 2
+		cfg.SubscriberBuffer = 2
+		cfg.EvictInterval = -1
+		cfg.Now = clock.Now
+	})
+	defer relay.Close()
+
+	// 1. Sequence stays monotonic across room eviction & recreation.
+	s1, err := relay.SendSignal("room-mono", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer})
+	if err != nil || s1.Seq != 1 {
+		t.Fatalf("s1 = (%+v, %v)", s1, err)
+	}
+	clock.Advance(10 * time.Minute)
+	relay.EvictNow()
+	if relay.RoomCount() != 0 {
+		t.Fatalf("expected room evicted, count=%d", relay.RoomCount())
+	}
+	s2, err := relay.SendSignal("room-mono", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer})
+	if err != nil || s2.Seq <= s1.Seq {
+		t.Fatalf("seq reset after room GC: s1=%d s2=%d err=%v", s1.Seq, s2.Seq, err)
+	}
+	if polled := relay.PollSignals("room-mono", "bob", s1.Seq); len(polled) != 1 || polled[0].Seq != s2.Seq {
+		t.Fatalf("PollSignals after room recreation = %+v, want seq %d", polled, s2.Seq)
+	}
+
+	// 2. Future timestamps are clamped so TTL eviction cannot be bypassed.
+	future := clock.Now().Add(365 * 24 * time.Hour)
+	sf, err := relay.SendSignal("room-mono", rtc.Signal{
+		FromID:    "alice",
+		ToID:      "bob",
+		Kind:      rtc.SignalICE,
+		CreatedAt: future,
+	})
+	if err != nil || sf.CreatedAt.After(clock.Now()) {
+		t.Fatalf("future signal timestamp not clamped: %+v", sf)
+	}
+	pf := relay.Heartbeat("room-mono", rtc.Participant{
+		UserID:     "alice",
+		LastSeenAt: future,
+		JoinedAt:   future,
+		Meta:       map[string]any{"settings": map[string]any{"muted": false}},
+	})
+	if pf.LastSeenAt.After(clock.Now()) || pf.JoinedAt.After(clock.Now()) {
+		t.Fatalf("future participant timestamps not clamped: %+v", pf)
+	}
+
+	// 3. Deep-clone Participant.Meta prevents silent mutation.
+	pf.Meta["settings"].(map[string]any)["muted"] = true
+	roster := relay.Participants("room-mono")
+	if len(roster) != 1 || roster[0].Meta["settings"].(map[string]any)["muted"] != false {
+		t.Fatalf("Participant.Meta was shallow-copied and mutated: %+v", roster)
+	}
+
+	// 4. Slow subscriber closes on overflow instead of silently dropping the offer.
+	sub := relay.Subscribe("room-slow", "bob", 0)
+	defer sub.Close()
+	for i := 0; i < 16; i++ {
+		_, _ = relay.SendSignal("room-slow", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalICE})
+	}
+	closed := false
+	deadline := time.After(500 * time.Millisecond)
+	for !closed {
+		select {
+		case _, ok := <-sub.Signals():
+			if !ok {
+				closed = true
+			}
+		case <-deadline:
+			t.Fatal("expected overflowing subscriber channel to close for Last-Event-ID reconnect")
+		}
+	}
+
+	// 5. Payload cap and MaxRooms enforced.
+	if _, err := relay.SendSignal("room-mono", rtc.Signal{
+		FromID:  "alice",
+		ToID:    "bob",
+		Kind:    rtc.SignalOffer,
+		Payload: json.RawMessage(`"` + strings.Repeat("x", 100) + `"`),
+	}); !errors.Is(err, rtc.ErrPayloadTooLarge) {
+		t.Fatalf("oversized payload err = %v, want ErrPayloadTooLarge", err)
+	}
+	if _, err := relay.SendSignal("room-third", rtc.Signal{
+		FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer,
+	}); !errors.Is(err, rtc.ErrLimitExceeded) {
+		t.Fatalf("third room err = %v, want ErrLimitExceeded", err)
+	}
 }

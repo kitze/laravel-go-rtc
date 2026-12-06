@@ -144,6 +144,7 @@ func (c TURNConfig) validate() error {
 // public STUN servers when unconfigured.
 type TURNClient struct {
 	mu         sync.Mutex
+	fetchSem   chan struct{}
 	cfg        TURNConfig
 	httpClient *http.Client
 
@@ -160,6 +161,7 @@ func NewTURNClient(cfg TURNConfig) *TURNClient {
 		client = &http.Client{Timeout: DefaultTURNHTTPTimeout}
 	}
 	return &TURNClient{
+		fetchSem:   make(chan struct{}, 1),
 		cfg:        norm,
 		httpClient: client,
 	}
@@ -198,13 +200,26 @@ func (c *TURNClient) InvalidateCache() {
 	c.cachedExpiresAt = time.Time{}
 }
 
+func (c *TURNClient) cacheHitLocked(ttl int, now time.Time) (*ICEServersResponse, bool) {
+	if c.cached == nil || c.cachedTTL != ttl || !now.Before(c.cachedExpiresAt) {
+		return nil, false
+	}
+	if c.cached.ExpiresAt != nil && !now.Before(*c.cached.ExpiresAt) {
+		return nil, false
+	}
+	return cloneICEServersResponse(c.cached), true
+}
+
 // GenerateICEServers requests ephemeral ICE servers from Cloudflare Calls TURN
 // API (or returns fallback STUN servers when credentials are not configured).
 // Passing an optional ttlSeconds overrides Config.TTLSeconds for this request.
 func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) (*ICEServersResponse, error) {
 	c.mu.Lock()
+	if c.fetchSem == nil {
+		c.fetchSem = make(chan struct{}, 1)
+	}
+	sem := c.fetchSem
 	cfg := c.cfg
-	httpClient := c.httpClient
 	now := c.nowLocked()
 
 	ttl := cfg.TTLSeconds
@@ -221,8 +236,41 @@ func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) 
 		}, nil
 	}
 
-	if c.cached != nil && c.cachedTTL == ttl && now.Before(c.cachedExpiresAt) {
-		res := cloneICEServersResponse(c.cached)
+	if res, ok := c.cacheHitLocked(ttl, now); ok {
+		c.mu.Unlock()
+		return res, nil
+	}
+	c.mu.Unlock()
+
+	// Single-flight: serialize cache misses while honoring caller context cancellation.
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	// Re-check config and cache after acquiring single-flight token.
+	c.mu.Lock()
+	cfg = c.cfg
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: DefaultTURNHTTPTimeout}
+	}
+	now = c.nowLocked()
+	ttl = cfg.TTLSeconds
+	if len(ttlSeconds) > 0 && ttlSeconds[0] > 0 {
+		ttl = ttlSeconds[0]
+	}
+	if strings.TrimSpace(cfg.TokenID) == "" || strings.TrimSpace(cfg.APIToken) == "" {
+		c.mu.Unlock()
+		return &ICEServersResponse{
+			ICEServers: cloneICEServers(cfg.FallbackServers),
+			TTLSeconds: ttl,
+			Source:     "fallback",
+		}, nil
+	}
+	if res, ok := c.cacheHitLocked(ttl, now); ok {
 		c.mu.Unlock()
 		return res, nil
 	}
@@ -251,11 +299,17 @@ func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) 
 	cacheDur := computeCacheTTL(cfg.CacheTTL, ttl)
 	if cacheDur > 0 {
 		c.mu.Lock()
-		// Avoid caching stale credentials if Reconfigure happened while fetching.
-		if c.cfg.TokenID == cfg.TokenID && c.cfg.APIToken == cfg.APIToken && c.cfg.BaseURL == cfg.BaseURL {
+		// Avoid caching stale credentials if Reconfigure happened while fetching,
+		// and never cache past the credential's request-start expiration.
+		completedAt := c.nowLocked()
+		cacheUntil := now.Add(cacheDur)
+		if expiresAt.Before(cacheUntil) {
+			cacheUntil = expiresAt
+		}
+		if c.cfg.TokenID == cfg.TokenID && c.cfg.APIToken == cfg.APIToken && c.cfg.BaseURL == cfg.BaseURL && completedAt.Before(cacheUntil) {
 			c.cached = cloneICEServersResponse(resp)
 			c.cachedTTL = ttl
-			c.cachedExpiresAt = c.nowLocked().Add(cacheDur)
+			c.cachedExpiresAt = cacheUntil
 		}
 		c.mu.Unlock()
 	}
@@ -339,7 +393,7 @@ func computeCacheTTL(configured time.Duration, ttlSeconds int) time.Duration {
 	if configured == 0 {
 		return min(maxByCred, DefaultTURNMaxCacheTTL)
 	}
-	return min(configured, time.Duration(ttlSeconds)*time.Second)
+	return min(configured, maxByCred)
 }
 
 func (c *TURNClient) nowLocked() time.Time {

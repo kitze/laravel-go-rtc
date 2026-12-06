@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
@@ -18,10 +18,12 @@ import (
 // Default relay timing and capacity limits.
 const (
 	DefaultMaxSignalsPerRoom = 256
+	DefaultMaxPayloadBytes   = 256 * 1024    // 256 KiB
 	DefaultSignalTTL         = 2 * time.Hour // matches coworking-room.ts 2h prune window
 	DefaultParticipantTTL    = 45 * time.Second
 	DefaultEvictInterval     = 5 * time.Second
 	DefaultKeepAlive         = 15 * time.Second
+	DefaultWriteTimeout      = 15 * time.Second
 	DefaultSubscriberBuffer  = 64
 )
 
@@ -94,13 +96,25 @@ type Participant struct {
 // RelayConfig configures a [Relay].
 type RelayConfig struct {
 	MaxSignalsPerRoom int
-	SignalTTL         time.Duration
-	ParticipantTTL    time.Duration
+	// MaxPayloadBytes caps each Signal.Payload in bytes. Zero defaults to
+	// DefaultMaxPayloadBytes (256 KiB); negative disables the cap.
+	MaxPayloadBytes int
+	// MaxRooms optionally caps active rooms (0 = unlimited).
+	MaxRooms int
+	// MaxParticipantsPerRoom optionally caps tracked participants per room (0 = unlimited).
+	MaxParticipantsPerRoom int
+	// MaxSubscribersPerRoom optionally caps active subscribers per room (0 = unlimited).
+	MaxSubscribersPerRoom int
+	SignalTTL             time.Duration
+	ParticipantTTL        time.Duration
 	// EvictInterval controls how frequently the background eviction goroutine
 	// sweeps expired signals and participants. Set negative to disable the
 	// background ticker (lazy eviction + EvictNow still apply).
-	EvictInterval    time.Duration
-	KeepAlive        time.Duration
+	EvictInterval time.Duration
+	KeepAlive     time.Duration
+	// WriteTimeout is the per-frame write/flush deadline used by ServeSSE.
+	// Zero defaults to DefaultWriteTimeout (15s); negative disables deadlines.
+	WriteTimeout     time.Duration
 	SubscriberBuffer int
 	Now              func() time.Time
 }
@@ -109,10 +123,12 @@ type RelayConfig struct {
 func DefaultRelayConfig() RelayConfig {
 	return RelayConfig{
 		MaxSignalsPerRoom: DefaultMaxSignalsPerRoom,
+		MaxPayloadBytes:   DefaultMaxPayloadBytes,
 		SignalTTL:         DefaultSignalTTL,
 		ParticipantTTL:    DefaultParticipantTTL,
 		EvictInterval:     DefaultEvictInterval,
 		KeepAlive:         DefaultKeepAlive,
+		WriteTimeout:      DefaultWriteTimeout,
 		SubscriberBuffer:  DefaultSubscriberBuffer,
 	}
 }
@@ -120,6 +136,9 @@ func DefaultRelayConfig() RelayConfig {
 func normalizeRelayConfig(cfg RelayConfig) RelayConfig {
 	if cfg.MaxSignalsPerRoom == 0 {
 		cfg.MaxSignalsPerRoom = DefaultMaxSignalsPerRoom
+	}
+	if cfg.MaxPayloadBytes == 0 {
+		cfg.MaxPayloadBytes = DefaultMaxPayloadBytes
 	}
 	if cfg.SignalTTL == 0 {
 		cfg.SignalTTL = DefaultSignalTTL
@@ -132,6 +151,9 @@ func normalizeRelayConfig(cfg RelayConfig) RelayConfig {
 	}
 	if cfg.KeepAlive == 0 {
 		cfg.KeepAlive = DefaultKeepAlive
+	}
+	if cfg.WriteTimeout == 0 {
+		cfg.WriteTimeout = DefaultWriteTimeout
 	}
 	if cfg.SubscriberBuffer == 0 {
 		cfg.SubscriberBuffer = DefaultSubscriberBuffer
@@ -185,24 +207,23 @@ type roomSubscriber struct {
 	closed bool
 }
 
-func (s *roomSubscriber) send(sig Signal) {
+func (s *roomSubscriber) send(sig Signal) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return false
 	}
 	select {
 	case s.ch <- sig:
+		return true
 	default:
-		// Drop oldest buffered item to avoid blocking signaling fanout.
-		select {
-		case <-s.ch:
-		default:
-		}
-		select {
-		case s.ch <- sig:
-		default:
-		}
+		// Consumer fell behind its signaling buffer: close the subscription so
+		// SSE clients auto-reconnect with Last-Event-ID and backfill missed
+		// offers/answers cleanly from the ring buffer instead of silently
+		// dropping signaling messages.
+		s.closed = true
+		close(s.ch)
+		return false
 	}
 }
 
@@ -216,7 +237,6 @@ func (s *roomSubscriber) close() {
 }
 
 type roomState struct {
-	nextSeq      uint64
 	signals      []Signal
 	participants map[string]*Participant
 	subscribers  map[uint64]*roomSubscriber
@@ -236,6 +256,7 @@ type Relay struct {
 	mu        sync.RWMutex
 	cfg       RelayConfig
 	rooms     map[string]*roomState
+	nextSeq   uint64
 	nextSubID uint64
 	closed    bool
 
@@ -284,22 +305,21 @@ func (r *Relay) reconfigure(cfg RelayConfig) {
 // Close stops the background eviction goroutine and closes all active
 // subscriptions across all rooms. Safe to call multiple times.
 func (r *Relay) Close() error {
-	r.stopEvictLoop()
-
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil
-	}
+	alreadyClosed := r.closed
 	r.closed = true
 	var subs []*roomSubscriber
-	for _, rm := range r.rooms {
-		for id, sub := range rm.subscribers {
-			subs = append(subs, sub)
-			delete(rm.subscribers, id)
+	if !alreadyClosed {
+		for _, rm := range r.rooms {
+			for id, sub := range rm.subscribers {
+				subs = append(subs, sub)
+				delete(rm.subscribers, id)
+			}
 		}
 	}
 	r.mu.Unlock()
+
+	r.stopEvictLoop()
 
 	for _, sub := range subs {
 		sub.close()
@@ -307,9 +327,20 @@ func (r *Relay) Close() error {
 	return nil
 }
 
+func (r *Relay) isClosed() bool {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	return closed
+}
+
 func (r *Relay) startEvictLoop(interval time.Duration) {
 	r.loopMu.Lock()
 	defer r.loopMu.Unlock()
+
+	if r.isClosed() {
+		return
+	}
 
 	if r.loopStop != nil {
 		if r.loopInt == interval {
@@ -321,6 +352,10 @@ func (r *Relay) startEvictLoop(interval time.Duration) {
 		r.loopDone = nil
 		close(stop)
 		<-done
+	}
+
+	if r.isClosed() {
+		return
 	}
 
 	stop := make(chan struct{})
@@ -366,17 +401,21 @@ func (r *Relay) nowLocked() time.Time {
 	return time.Now().UTC()
 }
 
-func (r *Relay) getOrCreateRoomLocked(roomID string) *roomState {
+func (r *Relay) getOrCreateRoomLocked(roomID string) (*roomState, bool) {
 	rm := r.rooms[roomID]
-	if rm == nil {
-		rm = newRoomState()
-		r.rooms[roomID] = rm
+	if rm != nil {
+		return rm, true
 	}
-	return rm
+	if r.cfg.MaxRooms > 0 && len(r.rooms) >= r.cfg.MaxRooms {
+		return nil, false
+	}
+	rm = newRoomState()
+	r.rooms[roomID] = rm
+	return rm, true
 }
 
 // SendSignal appends a signaling message to roomID's bounded ring buffer,
-// assigns a monotonic per-room Seq, and immediately delivers it to matching
+// assigns a monotonic Seq, and immediately delivers it to matching
 // real-time subscribers. If sig.ToID is empty, the signal is broadcast to all
 // other participants in roomID.
 func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
@@ -398,13 +437,19 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 	if r.closed {
 		return Signal{}, ErrRelayClosed
 	}
+	if r.cfg.MaxPayloadBytes > 0 && len(sig.Payload) > r.cfg.MaxPayloadBytes {
+		return Signal{}, ErrPayloadTooLarge
+	}
 
 	now := r.nowLocked()
-	rm := r.getOrCreateRoomLocked(roomID)
+	rm, ok := r.getOrCreateRoomLocked(roomID)
+	if !ok {
+		return Signal{}, ErrLimitExceeded
+	}
 	r.pruneRoomSignalsLocked(rm, now)
 
-	rm.nextSeq++
-	sig.Seq = rm.nextSeq
+	r.nextSeq++
+	sig.Seq = r.nextSeq
 	sig.RoomID = roomID
 	if sig.ID == "" {
 		sig.ID = fmt.Sprintf("%s:%d", roomID, sig.Seq)
@@ -413,6 +458,9 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 		sig.CreatedAt = now
 	} else {
 		sig.CreatedAt = sig.CreatedAt.UTC()
+		if sig.CreatedAt.After(now) {
+			sig.CreatedAt = now
+		}
 	}
 	if len(sig.Payload) == 0 {
 		sig.Payload = json.RawMessage("{}")
@@ -421,15 +469,20 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 	}
 
 	if len(rm.signals) >= r.cfg.MaxSignalsPerRoom {
-		// Drop oldest signal(s) to keep ring buffer strictly bounded.
+		// Drop oldest signal(s) to keep ring buffer strictly bounded and clear tail references.
 		drop := len(rm.signals) - r.cfg.MaxSignalsPerRoom + 1
-		rm.signals = append(rm.signals[:0], rm.signals[drop:]...)
+		oldLen := len(rm.signals)
+		kept := copy(rm.signals, rm.signals[drop:])
+		clear(rm.signals[kept:oldLen])
+		rm.signals = rm.signals[:kept]
 	}
 	rm.signals = append(rm.signals, sig)
 
-	for _, sub := range rm.subscribers {
+	for id, sub := range rm.subscribers {
 		if matchesRecipient(sig, sub.userID) {
-			sub.send(cloneSignal(sig))
+			if !sub.send(cloneSignal(sig)) {
+				delete(rm.subscribers, id)
+			}
 		}
 	}
 
@@ -508,7 +561,13 @@ func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscri
 	}
 
 	now := r.nowLocked()
-	rm := r.getOrCreateRoomLocked(roomID)
+	rm, ok := r.getOrCreateRoomLocked(roomID)
+	if !ok || (r.cfg.MaxSubscribersPerRoom > 0 && len(rm.subscribers) >= r.cfg.MaxSubscribersPerRoom) {
+		sub := &roomSubscriber{userID: userID, ch: make(chan Signal)}
+		sub.close()
+		r.mu.Unlock()
+		return &SignalSubscription{sub: sub, cancel: func() {}}
+	}
 	r.pruneRoomSignalsLocked(rm, now)
 
 	var backfill []Signal
@@ -546,6 +605,23 @@ func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscri
 	return &SignalSubscription{sub: sub, cancel: cancel}
 }
 
+func setSSEWriteDeadline(rc *http.ResponseController, timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	if err := rc.SetWriteDeadline(time.Now().Add(timeout)); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	return nil
+}
+
+func clearSSEWriteDeadline(rc *http.ResponseController, timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
 // ServeSSE serves a standard net/http Server-Sent Events stream of signaling
 // messages for userID in roomID, starting after afterSeq (or the request's
 // Last-Event-ID header when afterSeq == 0). Each event carries `id: <seq>`,
@@ -557,6 +633,14 @@ func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userI
 	sub := r.Subscribe(roomID, userID, afterSeq)
 	defer sub.Close()
 
+	r.mu.RLock()
+	keepAlive := r.cfg.KeepAlive
+	writeTimeout := r.cfg.WriteTimeout
+	r.mu.RUnlock()
+	if keepAlive <= 0 {
+		keepAlive = DefaultKeepAlive
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
@@ -564,14 +648,14 @@ func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userI
 	w.WriteHeader(http.StatusOK)
 
 	rc := http.NewResponseController(w)
-	_ = rc.Flush()
-
-	r.mu.RLock()
-	keepAlive := r.cfg.KeepAlive
-	r.mu.RUnlock()
-	if keepAlive <= 0 {
-		keepAlive = DefaultKeepAlive
+	if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+		return
 	}
+	if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return
+	}
+	clearSSEWriteDeadline(rc, writeTimeout)
+
 	ticker := time.NewTicker(keepAlive)
 	defer ticker.Stop()
 
@@ -588,26 +672,37 @@ func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userI
 			if err != nil {
 				continue
 			}
+			if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+				return
+			}
 			if _, err := fmt.Fprintf(w, "id: %d\nevent: signal\ndata: %s\n\n", sig.Seq, data); err != nil {
 				return
 			}
-			if err := rc.Flush(); err != nil {
+			if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 				return
 			}
+			clearSSEWriteDeadline(rc, writeTimeout)
 		case <-ticker.C:
+			if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+				return
+			}
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-			if err := rc.Flush(); err != nil {
+			if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 				return
 			}
+			clearSSEWriteDeadline(rc, writeTimeout)
 		}
 	}
 }
 
 // Stream returns a Laravel SSE [*web.Response] delivering real-time signals
-// for userID in roomID starting after afterSeq.
+// for userID in roomID starting after afterSeq (or Last-Event-ID when afterSeq == 0).
 func (r *Relay) Stream(req *web.Request, roomID, userID string, afterSeq uint64) *web.Response {
+	if afterSeq == 0 && req != nil {
+		afterSeq = parseAfterSeq("", req.Header.Get("Last-Event-ID"))
+	}
 	r.mu.RLock()
 	keepAlive := r.cfg.KeepAlive
 	r.mu.RUnlock()
@@ -657,17 +752,28 @@ func (r *Relay) Heartbeat(roomID string, participant Participant) Participant {
 	}
 
 	now := r.nowLocked()
-	rm := r.getOrCreateRoomLocked(roomID)
+	rm, ok := r.getOrCreateRoomLocked(roomID)
+	if !ok {
+		return Participant{}
+	}
 
 	if participant.LastSeenAt.IsZero() {
 		participant.LastSeenAt = now
 	} else {
 		participant.LastSeenAt = participant.LastSeenAt.UTC()
+		if participant.LastSeenAt.After(now) {
+			participant.LastSeenAt = now
+		}
 	}
 
 	if existing, ok := rm.participants[participant.UserID]; ok {
 		if participant.JoinedAt.IsZero() {
 			participant.JoinedAt = existing.JoinedAt
+		} else {
+			participant.JoinedAt = participant.JoinedAt.UTC()
+			if participant.JoinedAt.After(now) {
+				participant.JoinedAt = existing.JoinedAt
+			}
 		}
 		if participant.Name == "" {
 			participant.Name = existing.Name
@@ -675,10 +781,18 @@ func (r *Relay) Heartbeat(roomID string, participant Participant) Participant {
 		if participant.AvatarURL == "" {
 			participant.AvatarURL = existing.AvatarURL
 		}
-	} else if participant.JoinedAt.IsZero() {
-		participant.JoinedAt = participant.LastSeenAt
 	} else {
-		participant.JoinedAt = participant.JoinedAt.UTC()
+		if r.cfg.MaxParticipantsPerRoom > 0 && len(rm.participants) >= r.cfg.MaxParticipantsPerRoom {
+			return Participant{}
+		}
+		if participant.JoinedAt.IsZero() {
+			participant.JoinedAt = participant.LastSeenAt
+		} else {
+			participant.JoinedAt = participant.JoinedAt.UTC()
+			if participant.JoinedAt.After(now) {
+				participant.JoinedAt = participant.LastSeenAt
+			}
+		}
 	}
 
 	stored := cloneParticipant(participant)
@@ -809,6 +923,7 @@ func (r *Relay) pruneRoomSignalsLocked(rm *roomState, now time.Time) int {
 		}
 		keep = append(keep, sig)
 	}
+	clear(rm.signals[len(keep):])
 	rm.signals = keep
 	return evicted
 }
@@ -835,7 +950,124 @@ func cloneSignal(sig Signal) Signal {
 
 func cloneParticipant(p Participant) Participant {
 	if p.Meta != nil {
-		p.Meta = maps.Clone(p.Meta)
+		p.Meta = cloneMetaMap(p.Meta, nil)
 	}
 	return p
+}
+
+func cloneMetaMap(src map[string]any, seen map[uintptr]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(src)
+	ptr := rv.Pointer()
+	if seen == nil {
+		seen = make(map[uintptr]any)
+	} else if existing, ok := seen[ptr]; ok {
+		if cm, ok := existing.(map[string]any); ok {
+			return cm
+		}
+	}
+	dst := make(map[string]any, len(src))
+	seen[ptr] = dst
+	for k, v := range src {
+		dst[k] = cloneMetaValue(v, seen)
+	}
+	return dst
+}
+
+func cloneMetaValue(v any, seen map[uintptr]any) any {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string, bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, time.Time:
+		return x
+	case map[string]any:
+		return cloneMetaMap(x, seen)
+	case []string:
+		return slices.Clone(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		rv := reflect.ValueOf(x)
+		ptr := rv.Pointer()
+		if ptr != 0 && len(x) > 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		out := make([]any, len(x))
+		if ptr != 0 && len(x) > 0 {
+			seen[ptr] = out
+		}
+		for i, elem := range x {
+			out[i] = cloneMetaValue(elem, seen)
+		}
+		return out
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 && rv.Len() > 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		if ptr != 0 && rv.Len() > 0 {
+			seen[ptr] = cp.Interface()
+		}
+		for i := 0; i < rv.Len(); i++ {
+			elem := rv.Index(i)
+			cloned := cloneMetaValue(elem.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.Index(i).Set(cv)
+					continue
+				}
+			}
+			cp.Index(i).Set(elem)
+		}
+		return cp.Interface()
+	case reflect.Map:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		if ptr != 0 {
+			seen[ptr] = cp.Interface()
+		}
+		iter := rv.MapRange()
+		for iter.Next() {
+			val := iter.Value()
+			cloned := cloneMetaValue(val.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.SetMapIndex(iter.Key(), cv)
+					continue
+				}
+			}
+			cp.SetMapIndex(iter.Key(), val)
+		}
+		return cp.Interface()
+	default:
+		return v
+	}
 }

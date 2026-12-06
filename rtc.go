@@ -32,6 +32,15 @@ type Config struct {
 	// and GET <RoutePrefix>/rooms/{room}/stream on the Laravel API router.
 	// Empty leaves route mounting to the application. RTC_ROUTE_PREFIX sets it.
 	RoutePrefix string
+
+	// AuthorizeStream, when set, is called by Service.StreamSignals to authenticate
+	// and authorize access to roomID. It must return the authoritative recipient
+	// userID (ignoring any spoofed ?userId= query parameter) or an error.
+	AuthorizeStream func(r *web.Request, roomID, requestedUserID string) (string, error)
+
+	// AuthorizeICEServers, when set, is called by Service.ICEServersHandler before
+	// issuing TURN/ICE credentials; returning a non-nil error responds with 403.
+	AuthorizeICEServers func(r *web.Request) error
 }
 
 // DefaultConfig returns a [Config] with production defaults.
@@ -163,6 +172,13 @@ func (s *Service) Close() error {
 // ICEServersHandler is a Laravel handler answering GET requests with ephemeral
 // Cloudflare TURN credentials (or fallback public STUN servers when unconfigured).
 func (s *Service) ICEServersHandler(r *web.Request) *web.Response {
+	if auth := s.Config().AuthorizeICEServers; auth != nil {
+		if err := auth(r); err != nil {
+			return web.JSON(map[string]string{
+				"error": "forbidden",
+			}).WithStatus(http.StatusForbidden)
+		}
+	}
 	res, err := s.TURN.GenerateICEServers(r)
 	if err != nil {
 		return web.Fail(err)
@@ -172,16 +188,31 @@ func (s *Service) ICEServersHandler(r *web.Request) *web.Response {
 
 // StreamSignals is a Laravel SSE handler streaming signaling messages for a room.
 // It resolves roomID from the `{room}` path parameter (or `?room=`), recipient
-// userID from `?userId=`, and cursor from `?afterSeq=` or `Last-Event-ID`.
-// Applications with session auth should typically call [Relay.Stream] directly
-// with the authenticated user ID.
+// userID from `Config.AuthorizeStream` (falling back to `?userId=` when no
+// authorizer is configured), and cursor from `?afterSeq=` or `Last-Event-ID`.
+// Applications with session auth should configure [Config.AuthorizeStream] or
+// call [Relay.Stream] directly with the authenticated user ID.
 func (s *Service) StreamSignals(r *web.Request) *web.Response {
 	roomID := strings.TrimSpace(r.PathValue("room"))
 	if roomID == "" {
 		roomID = strings.TrimSpace(r.URL.Query().Get("room"))
 	}
 	userID := strings.TrimSpace(r.URL.Query().Get("userId"))
-	if roomID == "" || userID == "" {
+	if auth := s.Config().AuthorizeStream; auth != nil {
+		if roomID == "" {
+			return web.JSON(map[string]string{
+				"error": "room is required",
+			}).WithStatus(http.StatusBadRequest)
+		}
+		resolvedUID, err := auth(r, roomID, userID)
+		resolvedUID = strings.TrimSpace(resolvedUID)
+		if err != nil || resolvedUID == "" {
+			return web.JSON(map[string]string{
+				"error": "forbidden",
+			}).WithStatus(http.StatusForbidden)
+		}
+		userID = resolvedUID
+	} else if roomID == "" || userID == "" {
 		return web.JSON(map[string]string{
 			"error": "room and userId are required",
 		}).WithStatus(http.StatusBadRequest)
@@ -222,4 +253,6 @@ var (
 	ErrSelfSignal        = errors.New("rtc: cannot signal yourself")
 	ErrInvalidSignalKind = errors.New("rtc: unsupported signal kind")
 	ErrRelayClosed       = errors.New("rtc: signaling relay is closed")
+	ErrPayloadTooLarge   = errors.New("rtc: signal payload exceeds maximum allowed size")
+	ErrLimitExceeded     = errors.New("rtc: relay resource limit exceeded")
 )
