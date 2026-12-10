@@ -36,11 +36,21 @@ type Config struct {
 	// AuthorizeStream, when set, is called by Service.StreamSignals to authenticate
 	// and authorize access to roomID. It must return the authoritative recipient
 	// userID (ignoring any spoofed ?userId= query parameter) or an error.
+	// When nil, StreamSignals fails closed (403) unless AllowUnauthenticatedStream is true.
 	AuthorizeStream func(r *web.Request, roomID, requestedUserID string) (string, error)
+
+	// AllowUnauthenticatedStream opts in to allowing Service.StreamSignals when
+	// AuthorizeStream is nil (default false — fails closed with 403).
+	AllowUnauthenticatedStream bool
 
 	// AuthorizeICEServers, when set, is called by Service.ICEServersHandler before
 	// issuing TURN/ICE credentials; returning a non-nil error responds with 403.
+	// When nil, ICEServersHandler fails closed (403) unless AllowUnauthenticatedICEServers is true.
 	AuthorizeICEServers func(r *web.Request) error
+
+	// AllowUnauthenticatedICEServers opts in to allowing Service.ICEServersHandler
+	// when AuthorizeICEServers is nil (default false — fails closed with 403).
+	AllowUnauthenticatedICEServers bool
 }
 
 // DefaultConfig returns a [Config] with production defaults.
@@ -116,6 +126,8 @@ func (s *Service) Register(app *laravel.Registrar) error {
 	cfg.TURN.FallbackOnError = env.Bool("CLOUDFLARE_TURN_FALLBACK_ON_ERROR", cfg.TURN.FallbackOnError)
 
 	cfg.Relay.MaxSignalsPerRoom = env.Int("RTC_MAX_SIGNALS_PER_ROOM", cfg.Relay.MaxSignalsPerRoom)
+	cfg.Relay.MaxRooms = env.Int("RTC_MAX_ROOMS", cfg.Relay.MaxRooms)
+	cfg.Relay.MaxParticipantsPerRoom = env.Int("RTC_MAX_PARTICIPANTS_PER_ROOM", cfg.Relay.MaxParticipantsPerRoom)
 	cfg.Relay.SignalTTL = parseDurationEnv(env, "RTC_SIGNAL_TTL", cfg.Relay.SignalTTL)
 	cfg.Relay.ParticipantTTL = parseDurationEnv(env, "RTC_PARTICIPANT_TTL", cfg.Relay.ParticipantTTL)
 	cfg.Relay.EvictInterval = parseDurationEnv(env, "RTC_EVICT_INTERVAL", cfg.Relay.EvictInterval)
@@ -171,15 +183,25 @@ func (s *Service) Close() error {
 
 // ICEServersHandler is a Laravel handler answering GET requests with ephemeral
 // Cloudflare TURN credentials (or fallback public STUN servers when unconfigured).
+// Fails closed with 403 when AuthorizeICEServers is nil unless AllowUnauthenticatedICEServers is true.
 func (s *Service) ICEServersHandler(r *web.Request) *web.Response {
-	if auth := s.Config().AuthorizeICEServers; auth != nil {
-		if err := auth(r); err != nil {
+	cfg := s.Config()
+	if cfg.AuthorizeICEServers != nil {
+		if err := cfg.AuthorizeICEServers(r); err != nil {
 			return web.JSON(map[string]string{
 				"error": "forbidden",
 			}).WithStatus(http.StatusForbidden)
 		}
+	} else if !cfg.AllowUnauthenticatedICEServers {
+		return web.JSON(map[string]string{
+			"error": "forbidden",
+		}).WithStatus(http.StatusForbidden)
 	}
-	res, err := s.TURN.GenerateICEServers(r)
+	ctx := context.Background()
+	if r != nil && r.Request != nil {
+		ctx = r.Context()
+	}
+	res, err := s.TURN.GenerateICEServers(ctx)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -188,23 +210,23 @@ func (s *Service) ICEServersHandler(r *web.Request) *web.Response {
 
 // StreamSignals is a Laravel SSE handler streaming signaling messages for a room.
 // It resolves roomID from the `{room}` path parameter (or `?room=`), recipient
-// userID from `Config.AuthorizeStream` (falling back to `?userId=` when no
-// authorizer is configured), and cursor from `?afterSeq=` or `Last-Event-ID`.
-// Applications with session auth should configure [Config.AuthorizeStream] or
-// call [Relay.Stream] directly with the authenticated user ID.
+// userID from `Config.AuthorizeStream`, and cursor from `?afterSeq=` or `Last-Event-ID`.
+// Fails closed with 403 when `Config.AuthorizeStream` is nil unless
+// `Config.AllowUnauthenticatedStream` is explicitly set to true.
 func (s *Service) StreamSignals(r *web.Request) *web.Response {
+	cfg := s.Config()
 	roomID := strings.TrimSpace(r.PathValue("room"))
 	if roomID == "" {
 		roomID = strings.TrimSpace(r.URL.Query().Get("room"))
 	}
 	userID := strings.TrimSpace(r.URL.Query().Get("userId"))
-	if auth := s.Config().AuthorizeStream; auth != nil {
+	if cfg.AuthorizeStream != nil {
 		if roomID == "" {
 			return web.JSON(map[string]string{
 				"error": "room is required",
 			}).WithStatus(http.StatusBadRequest)
 		}
-		resolvedUID, err := auth(r, roomID, userID)
+		resolvedUID, err := cfg.AuthorizeStream(r, roomID, userID)
 		resolvedUID = strings.TrimSpace(resolvedUID)
 		if err != nil || resolvedUID == "" {
 			return web.JSON(map[string]string{
@@ -212,10 +234,17 @@ func (s *Service) StreamSignals(r *web.Request) *web.Response {
 			}).WithStatus(http.StatusForbidden)
 		}
 		userID = resolvedUID
-	} else if roomID == "" || userID == "" {
-		return web.JSON(map[string]string{
-			"error": "room and userId are required",
-		}).WithStatus(http.StatusBadRequest)
+	} else {
+		if !cfg.AllowUnauthenticatedStream {
+			return web.JSON(map[string]string{
+				"error": "forbidden",
+			}).WithStatus(http.StatusForbidden)
+		}
+		if roomID == "" || userID == "" {
+			return web.JSON(map[string]string{
+				"error": "room and userId are required",
+			}).WithStatus(http.StatusBadRequest)
+		}
 	}
 	afterSeq := parseAfterSeq(r.URL.Query().Get("afterSeq"), r.Header.Get("Last-Event-ID"))
 	return s.Relay.Stream(r, roomID, userID, afterSeq)

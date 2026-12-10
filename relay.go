@@ -2,6 +2,7 @@ package rtc
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,14 +18,16 @@ import (
 
 // Default relay timing and capacity limits.
 const (
-	DefaultMaxSignalsPerRoom = 256
-	DefaultMaxPayloadBytes   = 256 * 1024    // 256 KiB
-	DefaultSignalTTL         = 2 * time.Hour // matches coworking-room.ts 2h prune window
-	DefaultParticipantTTL    = 45 * time.Second
-	DefaultEvictInterval     = 5 * time.Second
-	DefaultKeepAlive         = 15 * time.Second
-	DefaultWriteTimeout      = 15 * time.Second
-	DefaultSubscriberBuffer  = 64
+	DefaultMaxSignalsPerRoom      = 256
+	DefaultMaxPayloadBytes        = 256 * 1024 // 256 KiB
+	DefaultMaxRooms               = 1000
+	DefaultMaxParticipantsPerRoom = 64
+	DefaultSignalTTL              = 2 * time.Hour // matches coworking-room.ts 2h prune window
+	DefaultParticipantTTL         = 45 * time.Second
+	DefaultEvictInterval          = 5 * time.Second
+	DefaultKeepAlive              = 15 * time.Second
+	DefaultWriteTimeout           = 15 * time.Second
+	DefaultSubscriberBuffer       = 64
 )
 
 // SignalKind identifies a WebRTC signaling message type.
@@ -99,9 +102,10 @@ type RelayConfig struct {
 	// MaxPayloadBytes caps each Signal.Payload in bytes. Zero defaults to
 	// DefaultMaxPayloadBytes (256 KiB); negative disables the cap.
 	MaxPayloadBytes int
-	// MaxRooms optionally caps active rooms (0 = unlimited).
+	// MaxRooms caps active rooms. Values <= 0 default to DefaultMaxRooms (1000).
 	MaxRooms int
-	// MaxParticipantsPerRoom optionally caps tracked participants per room (0 = unlimited).
+	// MaxParticipantsPerRoom caps tracked participants per room.
+	// Values <= 0 default to DefaultMaxParticipantsPerRoom (64).
 	MaxParticipantsPerRoom int
 	// MaxSubscribersPerRoom optionally caps active subscribers per room (0 = unlimited).
 	MaxSubscribersPerRoom int
@@ -122,14 +126,16 @@ type RelayConfig struct {
 // DefaultRelayConfig returns a [RelayConfig] with sensible defaults.
 func DefaultRelayConfig() RelayConfig {
 	return RelayConfig{
-		MaxSignalsPerRoom: DefaultMaxSignalsPerRoom,
-		MaxPayloadBytes:   DefaultMaxPayloadBytes,
-		SignalTTL:         DefaultSignalTTL,
-		ParticipantTTL:    DefaultParticipantTTL,
-		EvictInterval:     DefaultEvictInterval,
-		KeepAlive:         DefaultKeepAlive,
-		WriteTimeout:      DefaultWriteTimeout,
-		SubscriberBuffer:  DefaultSubscriberBuffer,
+		MaxSignalsPerRoom:      DefaultMaxSignalsPerRoom,
+		MaxPayloadBytes:        DefaultMaxPayloadBytes,
+		MaxRooms:               DefaultMaxRooms,
+		MaxParticipantsPerRoom: DefaultMaxParticipantsPerRoom,
+		SignalTTL:              DefaultSignalTTL,
+		ParticipantTTL:         DefaultParticipantTTL,
+		EvictInterval:          DefaultEvictInterval,
+		KeepAlive:              DefaultKeepAlive,
+		WriteTimeout:           DefaultWriteTimeout,
+		SubscriberBuffer:       DefaultSubscriberBuffer,
 	}
 }
 
@@ -139,6 +145,12 @@ func normalizeRelayConfig(cfg RelayConfig) RelayConfig {
 	}
 	if cfg.MaxPayloadBytes == 0 {
 		cfg.MaxPayloadBytes = DefaultMaxPayloadBytes
+	}
+	if cfg.MaxRooms <= 0 {
+		cfg.MaxRooms = DefaultMaxRooms
+	}
+	if cfg.MaxParticipantsPerRoom <= 0 {
+		cfg.MaxParticipantsPerRoom = DefaultMaxParticipantsPerRoom
 	}
 	if cfg.SignalTTL == 0 {
 		cfg.SignalTTL = DefaultSignalTTL
@@ -234,6 +246,13 @@ func (s *roomSubscriber) close() {
 		close(s.ch)
 	}
 	s.mu.Unlock()
+}
+
+func (s *roomSubscriber) isClosed() bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed
 }
 
 type roomState struct {
@@ -479,6 +498,10 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 	rm.signals = append(rm.signals, sig)
 
 	for id, sub := range rm.subscribers {
+		if sub.isClosed() {
+			delete(rm.subscribers, id)
+			continue
+		}
 		if matchesRecipient(sig, sub.userID) {
 			if !sub.send(cloneSignal(sig)) {
 				delete(rm.subscribers, id)
@@ -562,7 +585,15 @@ func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscri
 
 	now := r.nowLocked()
 	rm, ok := r.getOrCreateRoomLocked(roomID)
-	if !ok || (r.cfg.MaxSubscribersPerRoom > 0 && len(rm.subscribers) >= r.cfg.MaxSubscribersPerRoom) {
+	if !ok {
+		sub := &roomSubscriber{userID: userID, ch: make(chan Signal)}
+		sub.close()
+		r.mu.Unlock()
+		return &SignalSubscription{sub: sub, cancel: func() {}}
+	}
+	pruneClosedSubscribersLocked(rm)
+	if r.cfg.MaxSubscribersPerRoom > 0 && len(rm.subscribers) >= r.cfg.MaxSubscribersPerRoom {
+		r.cleanupEmptyRoomLocked(roomID, rm)
 		sub := &roomSubscriber{userID: userID, ch: make(chan Signal)}
 		sub.close()
 		r.mu.Unlock()
@@ -710,6 +741,11 @@ func (r *Relay) Stream(req *web.Request, roomID, userID string, afterSeq uint64)
 		keepAlive = DefaultKeepAlive
 	}
 
+	ctx := context.Background()
+	if req != nil && req.Request != nil {
+		ctx = req.Context()
+	}
+
 	return web.EventStream{
 		KeepAlive:       keepAlive,
 		WithoutEndEvent: true,
@@ -719,7 +755,7 @@ func (r *Relay) Stream(req *web.Request, roomID, userID string, afterSeq uint64)
 
 			for {
 				select {
-				case <-req.Done():
+				case <-ctx.Done():
 					return nil
 				case sig, ok := <-sub.Signals():
 					if !ok {
@@ -783,6 +819,7 @@ func (r *Relay) Heartbeat(roomID string, participant Participant) Participant {
 		}
 	} else {
 		if r.cfg.MaxParticipantsPerRoom > 0 && len(rm.participants) >= r.cfg.MaxParticipantsPerRoom {
+			r.cleanupEmptyRoomLocked(roomID, rm)
 			return Participant{}
 		}
 		if participant.JoinedAt.IsZero() {
@@ -904,9 +941,18 @@ func (r *Relay) EvictNow() (evictedSignals, evictedParticipants int) {
 				evictedParticipants++
 			}
 		}
+		pruneClosedSubscribersLocked(rm)
 		r.cleanupEmptyRoomLocked(roomID, rm)
 	}
 	return evictedSignals, evictedParticipants
+}
+
+func pruneClosedSubscribersLocked(rm *roomState) {
+	for id, sub := range rm.subscribers {
+		if sub.isClosed() {
+			delete(rm.subscribers, id)
+		}
+	}
 }
 
 func (r *Relay) pruneRoomSignalsLocked(rm *roomState, now time.Time) int {

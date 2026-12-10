@@ -168,8 +168,8 @@ func TestRelayParticipantsHeartbeatLeaveAndBackgroundEviction(t *testing.T) {
 	t.Parallel()
 
 	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
-		cfg.ParticipantTTL = 55 * time.Millisecond
-		cfg.EvictInterval = 15 * time.Millisecond
+		cfg.ParticipantTTL = 250 * time.Millisecond
+		cfg.EvictInterval = 25 * time.Millisecond
 	})
 	defer relay.Close()
 
@@ -210,7 +210,7 @@ func TestRelayParticipantsHeartbeatLeaveAndBackgroundEviction(t *testing.T) {
 	}
 
 	// Background TTL eviction clears alice and removes empty room.
-	waitUntil(t, 500*time.Millisecond, func() bool {
+	waitUntil(t, 2*time.Second, func() bool {
 		return relay.ParticipantCount("room-a") == 0 && relay.RoomCount() == 0
 	}, "background participant eviction")
 }
@@ -445,6 +445,8 @@ func TestLaravelPackageIntegration(t *testing.T) {
 	svc := rtc.New(func(cfg *rtc.Config) {
 		cfg.Relay.EvictInterval = -1
 		cfg.RoutePrefix = "/rtc"
+		cfg.AllowUnauthenticatedICEServers = true
+		cfg.AllowUnauthenticatedStream = true
 	})
 	defer svc.Close()
 
@@ -880,4 +882,164 @@ func TestRelaySeqMonotonicAcrossRoomRecreationSlowConsumerAndLimits(t *testing.T
 	}); !errors.Is(err, rtc.ErrLimitExceeded) {
 		t.Fatalf("third room err = %v, want ErrLimitExceeded", err)
 	}
+}
+
+func TestFailClosedByDefaultWithoutAuthorizersAndContextPropagation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default Service with no AuthorizeStream / AuthorizeICEServers MUST return 403 on both routes.
+	svc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.RoutePrefix = "/rtc"
+	})
+	defer svc.Close()
+
+	env := newTestEnv(nil)
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{svc},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	recICE := httptest.NewRecorder()
+	app.ServeHTTP(recICE, httptest.NewRequest(http.MethodGet, "/api/rtc/ice-servers", nil))
+	if recICE.Code != http.StatusForbidden {
+		t.Fatalf("default /ice-servers status = %d, want 403", recICE.Code)
+	}
+
+	recStream := httptest.NewRecorder()
+	app.ServeHTTP(recStream, httptest.NewRequest(http.MethodGet, "/api/rtc/rooms/room-1/stream?userId=alice", nil))
+	if recStream.Code != http.StatusForbidden {
+		t.Fatalf("default /rooms/room-1/stream status = %d, want 403", recStream.Code)
+	}
+
+	// 2. Request context cancellation propagates into TURNClient.GenerateICEServers.
+	unblock := make(chan struct{})
+	defer close(unblock)
+	cfSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer cfSlow.Close()
+
+	ctxSvc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.AllowUnauthenticatedICEServers = true
+		cfg.TURN.TokenID = "tok-cancel"
+		cfg.TURN.APIToken = "api-cancel"
+		cfg.TURN.BaseURL = cfSlow.URL
+	})
+	defer ctxSvc.Close()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/rtc/ice-servers", nil).WithContext(canceledCtx)
+	resp := ctxSvc.ICEServersHandler(web.NewRequest(req))
+	if resp.Status < 400 && resp.Cause() == nil {
+		t.Fatalf("expected failed response for canceled request context, got status=%d cause=%v", resp.Status, resp.Cause())
+	}
+}
+
+func TestRelayDefaultLimitsAndOverflowSubscriberCleanup(t *testing.T) {
+	t.Parallel()
+
+	// 1. Zero or negative MaxRooms & MaxParticipantsPerRoom fall back to non-zero defaults (1000 & 64).
+	svc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.Relay.MaxRooms = 0
+		cfg.Relay.MaxParticipantsPerRoom = -5
+	})
+	defer svc.Close()
+
+	if got := svc.Config().Relay.MaxRooms; got != rtc.DefaultMaxRooms {
+		t.Fatalf("default MaxRooms = %d, want %d", got, rtc.DefaultMaxRooms)
+	}
+	if got := svc.Config().Relay.MaxParticipantsPerRoom; got != rtc.DefaultMaxParticipantsPerRoom {
+		t.Fatalf("default MaxParticipantsPerRoom = %d, want %d", got, rtc.DefaultMaxParticipantsPerRoom)
+	}
+
+	// Enforces DefaultMaxParticipantsPerRoom (64): 65th participant is rejected.
+	for i := 0; i < rtc.DefaultMaxParticipantsPerRoom; i++ {
+		p := svc.Relay.Heartbeat("room-cap", rtc.Participant{UserID: fmt.Sprintf("u-%d", i)})
+		if p.UserID == "" {
+			t.Fatalf("participant %d unexpectedly rejected", i)
+		}
+	}
+	if extra := svc.Relay.Heartbeat("room-cap", rtc.Participant{UserID: "u-overflow"}); extra.UserID != "" {
+		t.Fatalf("expected 65th participant to be rejected, got %+v", extra)
+	}
+
+	// 2. Closed overflow subscribers are removed from room.subscribers so MaxSubscribersPerRoom
+	// is not permanently exhausted and empty rooms GC cleanly.
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+		cfg.EvictInterval = -1
+		cfg.SignalTTL = time.Minute
+		cfg.SubscriberBuffer = 2
+		cfg.MaxSubscribersPerRoom = 1
+		cfg.Now = clock.Now
+	})
+	defer relay.Close()
+
+	// Attach sub1 and overflow it WITHOUT calling sub1.Close().
+	// Note: Subscribe allocates buffer >= len(backfill)+8, so send > 8 signals to guarantee overflow.
+	sub1 := relay.Subscribe("room-overflow", "bob", 0)
+	const overflowCount = 20
+	for i := 0; i < overflowCount; i++ {
+		if _, err := relay.SendSignal("room-overflow", rtc.Signal{
+			FromID: "alice",
+			ToID:   "bob",
+			Kind:   rtc.SignalICE,
+		}); err != nil {
+			t.Fatalf("SendSignal %d: %v", i, err)
+		}
+	}
+
+	// Drain sub1 with timeout until closed to confirm overflow closed it.
+	sub1Closed := false
+	deadline := time.After(500 * time.Millisecond)
+	for !sub1Closed {
+		select {
+		case _, ok := <-sub1.Signals():
+			if !ok {
+				sub1Closed = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for overflowing sub1 channel to close")
+		}
+	}
+
+	// Even before sub1.Close() is called, sub2 MUST succeed under MaxSubscribersPerRoom=1!
+	sub2 := relay.Subscribe("room-overflow", "bob", overflowCount)
+	defer sub2.Close()
+	if _, err := relay.SendSignal("room-overflow", rtc.Signal{
+		FromID: "alice",
+		ToID:   "bob",
+		Kind:   rtc.SignalBye,
+	}); err != nil {
+		t.Fatalf("SendSignal live for sub2: %v", err)
+	}
+	select {
+	case sig, ok := <-sub2.Signals():
+		if !ok || sig.Kind != rtc.SignalBye {
+			t.Fatalf("expected live SignalBye on sub2, got (%+v, ok=%v)", sig, ok)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for live signal on sub2 after overflow cleanup")
+	}
+
+	// Close sub2, advance past SignalTTL, and verify room is fully evicted even though sub1.Close() was never called.
+	sub2.Close()
+	clock.Advance(2 * time.Minute)
+	relay.EvictNow()
+	if relay.RoomCount() != 0 {
+		t.Fatalf("expected room GC after overflow cleanup, RoomCount=%d", relay.RoomCount())
+	}
+	sub1.Close()
 }

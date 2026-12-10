@@ -214,6 +214,9 @@ func (c *TURNClient) cacheHitLocked(ttl int, now time.Time) (*ICEServersResponse
 // API (or returns fallback STUN servers when credentials are not configured).
 // Passing an optional ttlSeconds overrides Config.TTLSeconds for this request.
 func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) (*ICEServersResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	if c.fetchSem == nil {
 		c.fetchSem = make(chan struct{}, 1)
