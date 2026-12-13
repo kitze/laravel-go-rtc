@@ -173,6 +173,26 @@ func normalizeRelayConfig(cfg RelayConfig) RelayConfig {
 	return cfg
 }
 
+func sanitizeRelayConfig(cfg RelayConfig) RelayConfig {
+	cfg = normalizeRelayConfig(cfg)
+	if cfg.MaxSignalsPerRoom <= 0 {
+		cfg.MaxSignalsPerRoom = DefaultMaxSignalsPerRoom
+	}
+	if cfg.SignalTTL <= 0 {
+		cfg.SignalTTL = DefaultSignalTTL
+	}
+	if cfg.ParticipantTTL <= 0 {
+		cfg.ParticipantTTL = DefaultParticipantTTL
+	}
+	if cfg.KeepAlive <= 0 {
+		cfg.KeepAlive = DefaultKeepAlive
+	}
+	if cfg.SubscriberBuffer <= 0 {
+		cfg.SubscriberBuffer = DefaultSubscriberBuffer
+	}
+	return cfg
+}
+
 func (c RelayConfig) validate() error {
 	if c.MaxSignalsPerRoom <= 0 {
 		return errors.New("rtc: MaxSignalsPerRoom must be positive")
@@ -285,9 +305,10 @@ type Relay struct {
 	loopInt  time.Duration
 }
 
-// NewRelay creates a [Relay] and starts its background TTL eviction goroutine
-// (unless EvictInterval < 0). Call [Relay.Close] when finished.
-func NewRelay(configure ...func(*RelayConfig)) *Relay {
+// TryNewRelay creates a [Relay] after normalizing and validating configuration,
+// returning an error if any required-positive setting is invalid.
+// Call [Relay.Close] when finished.
+func TryNewRelay(configure ...func(*RelayConfig)) (*Relay, error) {
 	cfg := DefaultRelayConfig()
 	for _, fn := range configure {
 		if fn != nil {
@@ -295,6 +316,28 @@ func NewRelay(configure ...func(*RelayConfig)) *Relay {
 		}
 	}
 	cfg = normalizeRelayConfig(cfg)
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return newRelayFromConfig(cfg), nil
+}
+
+// NewRelay creates a [Relay] and starts its background TTL eviction goroutine
+// (unless EvictInterval < 0). Invalid negative values for required-positive
+// settings fall back to their defaults; use [TryNewRelay] to reject invalid
+// configurations explicitly. Call [Relay.Close] when finished.
+func NewRelay(configure ...func(*RelayConfig)) *Relay {
+	cfg := DefaultRelayConfig()
+	for _, fn := range configure {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	cfg = sanitizeRelayConfig(cfg)
+	return newRelayFromConfig(cfg)
+}
+
+func newRelayFromConfig(cfg RelayConfig) *Relay {
 	r := &Relay{
 		cfg:   cfg,
 		rooms: make(map[string]*roomState),
@@ -308,7 +351,7 @@ func NewRelay(configure ...func(*RelayConfig)) *Relay {
 func (r *Relay) reconfigure(cfg RelayConfig) {
 	r.mu.Lock()
 	closed := r.closed
-	r.cfg = normalizeRelayConfig(cfg)
+	r.cfg = sanitizeRelayConfig(cfg)
 	interval := r.cfg.EvictInterval
 	r.mu.Unlock()
 
@@ -420,13 +463,16 @@ func (r *Relay) nowLocked() time.Time {
 	return time.Now().UTC()
 }
 
-func (r *Relay) getOrCreateRoomLocked(roomID string) (*roomState, bool) {
+func (r *Relay) getOrCreateRoomLocked(roomID string, now time.Time) (*roomState, bool) {
 	rm := r.rooms[roomID]
 	if rm != nil {
 		return rm, true
 	}
 	if r.cfg.MaxRooms > 0 && len(r.rooms) >= r.cfg.MaxRooms {
-		return nil, false
+		r.evictLocked(now)
+		if len(r.rooms) >= r.cfg.MaxRooms {
+			return nil, false
+		}
 	}
 	rm = newRoomState()
 	r.rooms[roomID] = rm
@@ -450,6 +496,9 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 	if !IsValidSignalKind(sig.Kind) {
 		return Signal{}, fmt.Errorf("%w: %q", ErrInvalidSignalKind, sig.Kind)
 	}
+	if len(sig.Payload) > 0 && !json.Valid(sig.Payload) {
+		return Signal{}, ErrInvalidPayload
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -461,7 +510,11 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 	}
 
 	now := r.nowLocked()
-	rm, ok := r.getOrCreateRoomLocked(roomID)
+	if !sig.CreatedAt.IsZero() && sig.CreatedAt.UTC().Before(now.Add(-r.cfg.SignalTTL)) {
+		return Signal{}, ErrSignalExpired
+	}
+
+	rm, ok := r.getOrCreateRoomLocked(roomID, now)
 	if !ok {
 		return Signal{}, ErrLimitExceeded
 	}
@@ -487,9 +540,13 @@ func (r *Relay) SendSignal(roomID string, sig Signal) (Signal, error) {
 		sig.Payload = slices.Clone(sig.Payload)
 	}
 
-	if len(rm.signals) >= r.cfg.MaxSignalsPerRoom {
+	maxSignals := r.cfg.MaxSignalsPerRoom
+	if maxSignals <= 0 {
+		maxSignals = DefaultMaxSignalsPerRoom
+	}
+	if len(rm.signals) >= maxSignals {
 		// Drop oldest signal(s) to keep ring buffer strictly bounded and clear tail references.
-		drop := len(rm.signals) - r.cfg.MaxSignalsPerRoom + 1
+		drop := len(rm.signals) - maxSignals + 1
 		oldLen := len(rm.signals)
 		kept := copy(rm.signals, rm.signals[drop:])
 		clear(rm.signals[kept:oldLen])
@@ -525,6 +582,9 @@ func (r *Relay) PollSignals(roomID, recipientUserID string, afterSeq uint64) []S
 	rm := r.rooms[roomID]
 	if rm == nil {
 		return []Signal{}
+	}
+	if afterSeq > r.nextSeq {
+		afterSeq = 0
 	}
 	cutoff := r.nowLocked().Add(-r.cfg.SignalTTL)
 	out := make([]Signal, 0)
@@ -571,35 +631,43 @@ func (r *Relay) PollSignalsSince(roomID, recipientUserID string, afterTime time.
 	return out
 }
 
-// Subscribe attaches a live signal listener for userID in roomID. Any buffered
-// non-expired signals with Seq > afterSeq are enqueued immediately in sequence
-// order before live signals arrive.
-func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscription {
+// TrySubscribe attaches a live signal listener for userID in roomID, returning
+// an error if the arguments are invalid, the relay is closed, or room /
+// subscriber capacity limits are exceeded. Any buffered non-expired signals
+// with Seq > afterSeq are enqueued immediately in sequence order before live
+// signals arrive. If afterSeq exceeds the relay's current sequence counter
+// (for example after a relay restart), the replay cursor resets to 0.
+func (r *Relay) TrySubscribe(roomID, userID string, afterSeq uint64) (*SignalSubscription, error) {
+	if roomID == "" {
+		return nil, ErrRoomRequired
+	}
+	if userID == "" {
+		return nil, ErrUserRequired
+	}
+
 	r.mu.Lock()
-	if r.closed || roomID == "" || userID == "" {
-		sub := &roomSubscriber{userID: userID, ch: make(chan Signal)}
-		sub.close()
+	if r.closed {
 		r.mu.Unlock()
-		return &SignalSubscription{sub: sub, cancel: func() {}}
+		return nil, ErrRelayClosed
 	}
 
 	now := r.nowLocked()
-	rm, ok := r.getOrCreateRoomLocked(roomID)
+	rm, ok := r.getOrCreateRoomLocked(roomID, now)
 	if !ok {
-		sub := &roomSubscriber{userID: userID, ch: make(chan Signal)}
-		sub.close()
 		r.mu.Unlock()
-		return &SignalSubscription{sub: sub, cancel: func() {}}
+		return nil, ErrLimitExceeded
 	}
 	pruneClosedSubscribersLocked(rm)
 	if r.cfg.MaxSubscribersPerRoom > 0 && len(rm.subscribers) >= r.cfg.MaxSubscribersPerRoom {
 		r.cleanupEmptyRoomLocked(roomID, rm)
-		sub := &roomSubscriber{userID: userID, ch: make(chan Signal)}
-		sub.close()
 		r.mu.Unlock()
-		return &SignalSubscription{sub: sub, cancel: func() {}}
+		return nil, ErrLimitExceeded
 	}
 	r.pruneRoomSignalsLocked(rm, now)
+
+	if afterSeq > r.nextSeq {
+		afterSeq = 0
+	}
 
 	var backfill []Signal
 	for _, sig := range rm.signals {
@@ -608,7 +676,11 @@ func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscri
 		}
 	}
 
-	bufSize := max(r.cfg.SubscriberBuffer, len(backfill)+8)
+	subBuf := r.cfg.SubscriberBuffer
+	if subBuf <= 0 {
+		subBuf = DefaultSubscriberBuffer
+	}
+	bufSize := max(subBuf, len(backfill)+8)
 	r.nextSubID++
 	sub := &roomSubscriber{
 		id:     r.nextSubID,
@@ -633,7 +705,34 @@ func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscri
 			sub.close()
 		})
 	}
-	return &SignalSubscription{sub: sub, cancel: cancel}
+	return &SignalSubscription{sub: sub, cancel: cancel}, nil
+}
+
+// Subscribe attaches a live signal listener for userID in roomID. Any buffered
+// non-expired signals with Seq > afterSeq are enqueued immediately in sequence
+// order before live signals arrive. On failure it returns an already-closed
+// subscription; use [Relay.TrySubscribe] to inspect subscription errors.
+func (r *Relay) Subscribe(roomID, userID string, afterSeq uint64) *SignalSubscription {
+	sub, err := r.TrySubscribe(roomID, userID, afterSeq)
+	if err != nil {
+		closed := &roomSubscriber{userID: userID, ch: make(chan Signal)}
+		closed.close()
+		return &SignalSubscription{sub: closed, cancel: func() {}}
+	}
+	return sub
+}
+
+func subscriptionErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrRoomRequired), errors.Is(err, ErrUserRequired):
+		return http.StatusBadRequest
+	case errors.Is(err, ErrLimitExceeded):
+		return http.StatusTooManyRequests
+	case errors.Is(err, ErrRelayClosed):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 func setSSEWriteDeadline(rc *http.ResponseController, timeout time.Duration) error {
@@ -654,14 +753,23 @@ func clearSSEWriteDeadline(rc *http.ResponseController, timeout time.Duration) {
 }
 
 // ServeSSE serves a standard net/http Server-Sent Events stream of signaling
-// messages for userID in roomID, starting after afterSeq (or the request's
-// Last-Event-ID header when afterSeq == 0). Each event carries `id: <seq>`,
+// messages for userID in roomID, starting after the request's valid
+// Last-Event-ID header (if present) or afterSeq. Each event carries `id: <seq>`,
 // `event: signal`, and the JSON-encoded [Signal].
 func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userID string, afterSeq uint64) {
-	if afterSeq == 0 {
-		afterSeq = parseAfterSeq("", req.Header.Get("Last-Event-ID"))
+	if req != nil {
+		if hdrSeq, ok := parseSeqValue(req.Header.Get("Last-Event-ID")); ok {
+			afterSeq = hdrSeq
+		}
 	}
-	sub := r.Subscribe(roomID, userID, afterSeq)
+	sub, err := r.TrySubscribe(roomID, userID, afterSeq)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(subscriptionErrorStatus(err))
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
 	defer sub.Close()
 
 	r.mu.RLock()
@@ -690,7 +798,10 @@ func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userI
 	ticker := time.NewTicker(keepAlive)
 	defer ticker.Stop()
 
-	ctx := req.Context()
+	ctx := context.Background()
+	if req != nil {
+		ctx = req.Context()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -701,7 +812,7 @@ func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userI
 			}
 			data, err := json.Marshal(sig)
 			if err != nil {
-				continue
+				return
 			}
 			if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
 				return
@@ -729,11 +840,21 @@ func (r *Relay) ServeSSE(w http.ResponseWriter, req *http.Request, roomID, userI
 }
 
 // Stream returns a Laravel SSE [*web.Response] delivering real-time signals
-// for userID in roomID starting after afterSeq (or Last-Event-ID when afterSeq == 0).
+// for userID in roomID starting after the request's valid Last-Event-ID header
+// (if present) or afterSeq.
 func (r *Relay) Stream(req *web.Request, roomID, userID string, afterSeq uint64) *web.Response {
-	if afterSeq == 0 && req != nil {
-		afterSeq = parseAfterSeq("", req.Header.Get("Last-Event-ID"))
+	if req != nil && req.Request != nil {
+		if hdrSeq, ok := parseSeqValue(req.Header.Get("Last-Event-ID")); ok {
+			afterSeq = hdrSeq
+		}
 	}
+	sub, err := r.TrySubscribe(roomID, userID, afterSeq)
+	if err != nil {
+		return web.JSON(map[string]string{
+			"error": err.Error(),
+		}).WithHeader("Cache-Control", "no-store").WithStatus(subscriptionErrorStatus(err))
+	}
+
 	r.mu.RLock()
 	keepAlive := r.cfg.KeepAlive
 	r.mu.RUnlock()
@@ -745,13 +866,16 @@ func (r *Relay) Stream(req *web.Request, roomID, userID string, afterSeq uint64)
 	if req != nil && req.Request != nil {
 		ctx = req.Context()
 	}
+	stopCancel := context.AfterFunc(ctx, sub.Close)
 
 	return web.EventStream{
 		KeepAlive:       keepAlive,
 		WithoutEndEvent: true,
 		Stream: func(send func(web.Event) error) error {
-			sub := r.Subscribe(roomID, userID, afterSeq)
-			defer sub.Close()
+			defer func() {
+				stopCancel()
+				sub.Close()
+			}()
 
 			for {
 				select {
@@ -775,7 +899,7 @@ func (r *Relay) Stream(req *web.Request, roomID, userID string, afterSeq uint64)
 }
 
 // Heartbeat records or refreshes participant's presence inside roomID,
-// preserving JoinedAt across subsequent heartbeats.
+// preserving JoinedAt across subsequent active heartbeats.
 func (r *Relay) Heartbeat(roomID string, participant Participant) Participant {
 	if roomID == "" || participant.UserID == "" {
 		return Participant{}
@@ -788,29 +912,16 @@ func (r *Relay) Heartbeat(roomID string, participant Participant) Participant {
 	}
 
 	now := r.nowLocked()
-	rm, ok := r.getOrCreateRoomLocked(roomID)
+	rm, ok := r.getOrCreateRoomLocked(roomID, now)
 	if !ok {
 		return Participant{}
 	}
+	r.pruneParticipantsLocked(rm, now)
 
-	if participant.LastSeenAt.IsZero() {
-		participant.LastSeenAt = now
-	} else {
-		participant.LastSeenAt = participant.LastSeenAt.UTC()
-		if participant.LastSeenAt.After(now) {
-			participant.LastSeenAt = now
-		}
-	}
+	participant.LastSeenAt = now
 
 	if existing, ok := rm.participants[participant.UserID]; ok {
-		if participant.JoinedAt.IsZero() {
-			participant.JoinedAt = existing.JoinedAt
-		} else {
-			participant.JoinedAt = participant.JoinedAt.UTC()
-			if participant.JoinedAt.After(now) {
-				participant.JoinedAt = existing.JoinedAt
-			}
-		}
+		participant.JoinedAt = existing.JoinedAt
 		if participant.Name == "" {
 			participant.Name = existing.Name
 		}
@@ -822,14 +933,7 @@ func (r *Relay) Heartbeat(roomID string, participant Participant) Participant {
 			r.cleanupEmptyRoomLocked(roomID, rm)
 			return Participant{}
 		}
-		if participant.JoinedAt.IsZero() {
-			participant.JoinedAt = participant.LastSeenAt
-		} else {
-			participant.JoinedAt = participant.JoinedAt.UTC()
-			if participant.JoinedAt.After(now) {
-				participant.JoinedAt = participant.LastSeenAt
-			}
-		}
+		participant.JoinedAt = now
 	}
 
 	stored := cloneParticipant(participant)
@@ -930,21 +1034,32 @@ func (r *Relay) EvictNow() (evictedSignals, evictedParticipants int) {
 		return 0, 0
 	}
 
-	now := r.nowLocked()
-	pCutoff := now.Add(-r.cfg.ParticipantTTL)
+	return r.evictLocked(r.nowLocked())
+}
 
+func (r *Relay) evictLocked(now time.Time) (evictedSignals, evictedParticipants int) {
 	for roomID, rm := range r.rooms {
 		evictedSignals += r.pruneRoomSignalsLocked(rm, now)
-		for uid, p := range rm.participants {
-			if p.LastSeenAt.Before(pCutoff) {
-				delete(rm.participants, uid)
-				evictedParticipants++
-			}
-		}
+		evictedParticipants += r.pruneParticipantsLocked(rm, now)
 		pruneClosedSubscribersLocked(rm)
 		r.cleanupEmptyRoomLocked(roomID, rm)
 	}
 	return evictedSignals, evictedParticipants
+}
+
+func (r *Relay) pruneParticipantsLocked(rm *roomState, now time.Time) int {
+	if len(rm.participants) == 0 {
+		return 0
+	}
+	cutoff := now.Add(-r.cfg.ParticipantTTL)
+	removed := 0
+	for uid, p := range rm.participants {
+		if p.LastSeenAt.Before(cutoff) {
+			delete(rm.participants, uid)
+			removed++
+		}
+	}
+	return removed
 }
 
 func pruneClosedSubscribersLocked(rm *roomState) {
@@ -1001,28 +1116,34 @@ func cloneParticipant(p Participant) Participant {
 	return p
 }
 
-func cloneMetaMap(src map[string]any, seen map[uintptr]any) map[string]any {
+type cloneIdentity struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
+func cloneMetaMap(src map[string]any, seen map[cloneIdentity]any) map[string]any {
 	if src == nil {
 		return nil
 	}
 	rv := reflect.ValueOf(src)
-	ptr := rv.Pointer()
+	key := cloneIdentity{typ: rv.Type(), ptr: rv.Pointer(), len: -1}
 	if seen == nil {
-		seen = make(map[uintptr]any)
-	} else if existing, ok := seen[ptr]; ok {
+		seen = make(map[cloneIdentity]any)
+	} else if existing, ok := seen[key]; ok {
 		if cm, ok := existing.(map[string]any); ok {
 			return cm
 		}
 	}
 	dst := make(map[string]any, len(src))
-	seen[ptr] = dst
+	seen[key] = dst
 	for k, v := range src {
 		dst[k] = cloneMetaValue(v, seen)
 	}
 	return dst
 }
 
-func cloneMetaValue(v any, seen map[uintptr]any) any {
+func cloneMetaValue(v any, seen map[cloneIdentity]any) any {
 	if v == nil {
 		return nil
 	}
@@ -1041,14 +1162,15 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 		}
 		rv := reflect.ValueOf(x)
 		ptr := rv.Pointer()
+		key := cloneIdentity{typ: rv.Type(), ptr: ptr, len: len(x)}
 		if ptr != 0 && len(x) > 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		out := make([]any, len(x))
 		if ptr != 0 && len(x) > 0 {
-			seen[ptr] = out
+			seen[key] = out
 		}
 		for i, elem := range x {
 			out[i] = cloneMetaValue(elem, seen)
@@ -1063,14 +1185,15 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 			return v
 		}
 		ptr := rv.Pointer()
+		key := cloneIdentity{typ: rv.Type(), ptr: ptr, len: rv.Len()}
 		if ptr != 0 && rv.Len() > 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 		if ptr != 0 && rv.Len() > 0 {
-			seen[ptr] = cp.Interface()
+			seen[key] = cp.Interface()
 		}
 		for i := 0; i < rv.Len(); i++ {
 			elem := rv.Index(i)
@@ -1090,14 +1213,15 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 			return v
 		}
 		ptr := rv.Pointer()
+		key := cloneIdentity{typ: rv.Type(), ptr: ptr, len: -1}
 		if ptr != 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 		if ptr != 0 {
-			seen[ptr] = cp.Interface()
+			seen[key] = cp.Interface()
 		}
 		iter := rv.MapRange()
 		for iter.Next() {

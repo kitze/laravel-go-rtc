@@ -170,7 +170,9 @@ func From(ctx context.Context) *Service {
 func (s *Service) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	cfg := s.cfg
+	cfg.TURN.FallbackServers = cloneICEServers(cfg.TURN.FallbackServers)
+	return cfg
 }
 
 // Close shuts down the underlying signaling [Relay] and its background goroutines.
@@ -251,18 +253,25 @@ func (s *Service) StreamSignals(r *web.Request) *web.Response {
 }
 
 func parseAfterSeq(queryVal, lastEventID string) uint64 {
-	raw := strings.TrimSpace(queryVal)
-	if raw == "" {
-		raw = strings.TrimSpace(lastEventID)
+	if n, ok := parseSeqValue(lastEventID); ok {
+		return n
 	}
+	if n, ok := parseSeqValue(queryVal); ok {
+		return n
+	}
+	return 0
+}
+
+func parseSeqValue(raw string) (uint64, bool) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return 0
+		return 0, false
 	}
 	n, err := strconv.ParseUint(raw, 10, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return n
+	return n, true
 }
 
 func parseDurationEnv(env *config.Env, key string, fallback time.Duration) time.Duration {
@@ -277,11 +286,14 @@ func parseDurationEnv(env *config.Env, key string, fallback time.Duration) time.
 
 // Sentinel errors returned by [Relay] and [TURNClient].
 var (
-	ErrRoomRequired      = errors.New("rtc: room ID is required")
-	ErrUserRequired      = errors.New("rtc: sender user ID is required")
-	ErrSelfSignal        = errors.New("rtc: cannot signal yourself")
-	ErrInvalidSignalKind = errors.New("rtc: unsupported signal kind")
-	ErrRelayClosed       = errors.New("rtc: signaling relay is closed")
-	ErrPayloadTooLarge   = errors.New("rtc: signal payload exceeds maximum allowed size")
-	ErrLimitExceeded     = errors.New("rtc: relay resource limit exceeded")
+	ErrRoomRequired        = errors.New("rtc: room ID is required")
+	ErrUserRequired        = errors.New("rtc: sender user ID is required")
+	ErrSelfSignal          = errors.New("rtc: cannot signal yourself")
+	ErrInvalidSignalKind   = errors.New("rtc: unsupported signal kind")
+	ErrInvalidPayload      = errors.New("rtc: signal payload must be valid JSON")
+	ErrSignalExpired       = errors.New("rtc: signal timestamp is older than SignalTTL")
+	ErrRelayClosed         = errors.New("rtc: signaling relay is closed")
+	ErrPayloadTooLarge     = errors.New("rtc: signal payload exceeds maximum allowed size")
+	ErrLimitExceeded       = errors.New("rtc: relay resource limit exceeded")
+	ErrTURNResponseExpired = errors.New("rtc: cloudflare turn response already expired")
 )

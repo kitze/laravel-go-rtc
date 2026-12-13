@@ -132,6 +132,14 @@ func normalizeTURNConfig(cfg TURNConfig) TURNConfig {
 	return cfg
 }
 
+func sanitizeTURNConfig(cfg TURNConfig) TURNConfig {
+	cfg = normalizeTURNConfig(cfg)
+	if cfg.TTLSeconds <= 0 {
+		cfg.TTLSeconds = DefaultTURNCredentialTTL
+	}
+	return cfg
+}
+
 func (c TURNConfig) validate() error {
 	if c.TTLSeconds <= 0 {
 		return errors.New("rtc: TURN TTLSeconds must be positive")
@@ -148,6 +156,7 @@ type TURNClient struct {
 	cfg        TURNConfig
 	httpClient *http.Client
 
+	cacheGeneration uint64
 	cached          *ICEServersResponse
 	cachedTTL       int
 	cachedExpiresAt time.Time
@@ -155,7 +164,7 @@ type TURNClient struct {
 
 // NewTURNClient creates a [TURNClient] from cfg.
 func NewTURNClient(cfg TURNConfig) *TURNClient {
-	norm := normalizeTURNConfig(cfg)
+	norm := sanitizeTURNConfig(cfg)
 	client := norm.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: DefaultTURNHTTPTimeout}
@@ -170,15 +179,16 @@ func NewTURNClient(cfg TURNConfig) *TURNClient {
 // Reconfigure updates the client's configuration and invalidates any cached
 // credentials.
 func (c *TURNClient) Reconfigure(cfg TURNConfig) {
-	norm := normalizeTURNConfig(cfg)
+	norm := sanitizeTURNConfig(cfg)
+	client := norm.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: DefaultTURNHTTPTimeout}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cfg = norm
-	if norm.HTTPClient != nil {
-		c.httpClient = norm.HTTPClient
-	} else if c.httpClient == nil {
-		c.httpClient = &http.Client{Timeout: DefaultTURNHTTPTimeout}
-	}
+	c.httpClient = client
+	c.cacheGeneration++
 	c.cached = nil
 	c.cachedTTL = 0
 	c.cachedExpiresAt = time.Time{}
@@ -195,6 +205,7 @@ func (c *TURNClient) Configured() bool {
 func (c *TURNClient) InvalidateCache() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cacheGeneration++
 	c.cached = nil
 	c.cachedTTL = 0
 	c.cachedExpiresAt = time.Time{}
@@ -245,6 +256,10 @@ func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) 
 	}
 	c.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Single-flight: serialize cache misses while honoring caller context cancellation.
 	select {
 	case sem <- struct{}{}:
@@ -261,6 +276,7 @@ func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) 
 		httpClient = &http.Client{Timeout: DefaultTURNHTTPTimeout}
 	}
 	now = c.nowLocked()
+	generation := c.cacheGeneration
 	ttl = cfg.TTLSeconds
 	if len(ttlSeconds) > 0 && ttlSeconds[0] > 0 {
 		ttl = ttlSeconds[0]
@@ -279,8 +295,15 @@ func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) 
 	}
 	c.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	servers, err := c.fetchCloudflareTURN(ctx, httpClient, cfg, ttl)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if cfg.FallbackOnError {
 			return &ICEServersResponse{
 				ICEServers: cloneICEServers(cfg.FallbackServers),
@@ -300,22 +323,34 @@ func (c *TURNClient) GenerateICEServers(ctx context.Context, ttlSeconds ...int) 
 	}
 
 	cacheDur := computeCacheTTL(cfg.CacheTTL, ttl)
-	if cacheDur > 0 {
-		c.mu.Lock()
-		// Avoid caching stale credentials if Reconfigure happened while fetching,
-		// and never cache past the credential's request-start expiration.
-		completedAt := c.nowLocked()
+	c.mu.Lock()
+	completedAt := c.nowLocked()
+	if !completedAt.Before(expiresAt) {
+		c.mu.Unlock()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if cfg.FallbackOnError {
+			return &ICEServersResponse{
+				ICEServers: cloneICEServers(cfg.FallbackServers),
+				TTLSeconds: ttl,
+				Source:     "fallback",
+			}, nil
+		}
+		return nil, ErrTURNResponseExpired
+	}
+	if cacheDur > 0 && c.cacheGeneration == generation {
 		cacheUntil := now.Add(cacheDur)
 		if expiresAt.Before(cacheUntil) {
 			cacheUntil = expiresAt
 		}
-		if c.cfg.TokenID == cfg.TokenID && c.cfg.APIToken == cfg.APIToken && c.cfg.BaseURL == cfg.BaseURL && completedAt.Before(cacheUntil) {
+		if completedAt.Before(cacheUntil) {
 			c.cached = cloneICEServersResponse(resp)
 			c.cachedTTL = ttl
 			c.cachedExpiresAt = cacheUntil
 		}
-		c.mu.Unlock()
 	}
+	c.mu.Unlock()
 
 	return cloneICEServersResponse(resp), nil
 }
@@ -371,18 +406,39 @@ func parseCloudflareTURNResponse(body []byte) ([]ICEServer, error) {
 
 	var list []ICEServer
 	if err := json.Unmarshal(envelope.ICEServers, &list); err == nil {
-		if len(list) == 0 {
-			return nil, errors.New("rtc: cloudflare turn response returned empty iceServers")
+		if err := validateICEServers(list); err != nil {
+			return nil, err
 		}
 		return list, nil
 	}
 
 	var single ICEServer
-	if err := json.Unmarshal(envelope.ICEServers, &single); err == nil && len(single.URLs) > 0 {
-		return []ICEServer{single}, nil
+	if err := json.Unmarshal(envelope.ICEServers, &single); err == nil {
+		servers := []ICEServer{single}
+		if err := validateICEServers(servers); err != nil {
+			return nil, err
+		}
+		return servers, nil
 	}
 
 	return nil, errors.New("rtc: cloudflare turn response has invalid iceServers format")
+}
+
+func validateICEServers(servers []ICEServer) error {
+	if len(servers) == 0 {
+		return errors.New("rtc: cloudflare turn response returned empty iceServers")
+	}
+	for _, server := range servers {
+		if len(server.URLs) == 0 {
+			return errors.New("rtc: cloudflare turn response ICE server missing urls")
+		}
+		for _, u := range server.URLs {
+			if strings.TrimSpace(u) == "" {
+				return errors.New("rtc: cloudflare turn response contains empty ICE server URL")
+			}
+		}
+	}
+	return nil
 }
 
 func computeCacheTTL(configured time.Duration, ttlSeconds int) time.Duration {

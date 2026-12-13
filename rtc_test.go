@@ -552,22 +552,49 @@ func TestConcurrentRaceAndNoGoroutineLeaks(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 
 	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
-		cfg.MaxSignalsPerRoom = 32
-		cfg.SignalTTL = 100 * time.Millisecond
-		cfg.ParticipantTTL = 100 * time.Millisecond
+		cfg.MaxSignalsPerRoom = 64
+		cfg.SubscriberBuffer = 128
+		cfg.SignalTTL = 2 * time.Second
+		cfg.ParticipantTTL = 2 * time.Second
 		cfg.EvictInterval = 10 * time.Millisecond
 	})
 
+	const workers = 8
+	var ready sync.WaitGroup
+	ready.Add(workers)
+	var sentDone sync.WaitGroup
+	sentDone.Add(workers)
+	start := make(chan struct{})
+
+	var received [workers]atomic.Int64
 	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
+	for g := 0; g < workers; g++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
 			room := fmt.Sprintf("room-%d", id%2)
 			uid := fmt.Sprintf("user-%d", id)
-			peer := fmt.Sprintf("user-%d", (id+1)%8)
-			sub := relay.Subscribe(room, uid, 0)
+			// Target a peer in the SAME room (id%2 == (id+2)%2).
+			peer := fmt.Sprintf("user-%d", (id+2)%workers)
+			sub, err := relay.TrySubscribe(room, uid, 0)
+			if err != nil {
+				t.Errorf("TrySubscribe(%s, %s): %v", room, uid, err)
+				ready.Done()
+				sentDone.Done()
+				return
+			}
 			defer sub.Close()
+
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				for range sub.Signals() {
+					received[id].Add(1)
+				}
+			}()
+
+			ready.Done()
+			<-start
 
 			for i := 0; i < 40; i++ {
 				relay.Heartbeat(room, rtc.Participant{UserID: uid, AudioEnabled: true})
@@ -579,10 +606,40 @@ func TestConcurrentRaceAndNoGoroutineLeaks(t *testing.T) {
 				_ = relay.PollSignals(room, uid, 0)
 				_ = relay.Participants(room)
 			}
+			sentDone.Done()
+			sentDone.Wait()
 			relay.Leave(room, uid)
+			sub.Close()
+			<-drainDone
 		}(g)
 	}
+	ready.Wait()
+	close(start)
 	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		if got := received[i].Load(); got == 0 {
+			t.Fatalf("worker %d received 0 signals, expected > 0 deliveries", i)
+		}
+	}
+
+	// Deterministic concurrent CloseRoom + subscriber cancellation phase.
+	var closeWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		sub, err := relay.TrySubscribe("room-close", fmt.Sprintf("u-%d", i), 0)
+		if err != nil {
+			t.Fatalf("TrySubscribe room-close: %v", err)
+		}
+		closeWG.Add(1)
+		go func(s *rtc.SignalSubscription) {
+			defer closeWG.Done()
+			for range s.Signals() {
+			}
+			s.Close()
+		}(sub)
+	}
+	relay.CloseRoom("room-close")
+	closeWG.Wait()
 
 	if err := relay.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -1042,4 +1099,809 @@ func TestRelayDefaultLimitsAndOverflowSubscriberCleanup(t *testing.T) {
 		t.Fatalf("expected room GC after overflow cleanup, RoomCount=%d", relay.RoomCount())
 	}
 	sub1.Close()
+}
+
+func TestRelayExpiredParticipantsLazyEvictionAndRejoin(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+		cfg.MaxParticipantsPerRoom = 1
+		cfg.ParticipantTTL = 30 * time.Second
+		cfg.EvictInterval = -1
+		cfg.Now = clock.Now
+	})
+	defer relay.Close()
+
+	alice1 := relay.Heartbeat("room-cap", rtc.Participant{
+		UserID:    "alice",
+		Name:      "Alice Old",
+		AvatarURL: "https://example.com/old.png",
+	})
+	if alice1.UserID != "alice" {
+		t.Fatalf("expected alice to join, got %+v", alice1)
+	}
+
+	// While Alice is active, Bob is rejected.
+	if bob := relay.Heartbeat("room-cap", rtc.Participant{UserID: "bob"}); bob.UserID != "" {
+		t.Fatalf("expected bob rejected while room full, got %+v", bob)
+	}
+
+	// Advance past ParticipantTTL without calling EvictNow().
+	clock.Advance(31 * time.Second)
+
+	bob := relay.Heartbeat("room-cap", rtc.Participant{UserID: "bob", Name: "Bob"})
+	if bob.UserID != "bob" {
+		t.Fatalf("expected bob to join after alice expired, got %+v", bob)
+	}
+
+	// Expire Bob and have Alice rejoin; she must get a fresh JoinedAt and not inherit stale Name/AvatarURL.
+	clock.Advance(31 * time.Second)
+	rejoinTime := clock.Now()
+	alice2 := relay.Heartbeat("room-cap", rtc.Participant{
+		UserID:   "alice",
+		JoinedAt: alice1.JoinedAt, // stale caller timestamp must not be inherited
+	})
+	if !alice2.JoinedAt.Equal(rejoinTime) {
+		t.Fatalf("alice2.JoinedAt = %v, want fresh %v", alice2.JoinedAt, rejoinTime)
+	}
+	if alice2.Name != "" || alice2.AvatarURL != "" {
+		t.Fatalf("rejoining expired alice inherited old profile: %+v", alice2)
+	}
+}
+
+func TestRelayExpiredRoomsReclaimedAtMaxRooms(t *testing.T) {
+	t.Parallel()
+
+	t.Run("signal-only room", func(t *testing.T) {
+		t.Parallel()
+		clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+			cfg.MaxRooms = 1
+			cfg.SignalTTL = time.Minute
+			cfg.EvictInterval = -1
+			cfg.Now = clock.Now
+		})
+		defer relay.Close()
+
+		if _, err := relay.SendSignal("room-a", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := relay.SendSignal("room-b", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer}); !errors.Is(err, rtc.ErrLimitExceeded) {
+			t.Fatalf("expected ErrLimitExceeded while room-a active, got %v", err)
+		}
+
+		clock.Advance(61 * time.Second)
+		if _, err := relay.SendSignal("room-b", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer}); err != nil {
+			t.Fatalf("expected room-b to reclaim expired room-a, got %v", err)
+		}
+		if relay.RoomCount() != 1 {
+			t.Fatalf("RoomCount = %d, want 1", relay.RoomCount())
+		}
+	})
+
+	t.Run("participant-only room", func(t *testing.T) {
+		t.Parallel()
+		clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+			cfg.MaxRooms = 1
+			cfg.ParticipantTTL = 30 * time.Second
+			cfg.EvictInterval = -1
+			cfg.Now = clock.Now
+		})
+		defer relay.Close()
+
+		if p := relay.Heartbeat("room-a", rtc.Participant{UserID: "alice"}); p.UserID != "alice" {
+			t.Fatalf("expected alice heartbeat in room-a, got %+v", p)
+		}
+		if p := relay.Heartbeat("room-b", rtc.Participant{UserID: "bob"}); p.UserID != "" {
+			t.Fatalf("expected room-b rejected while room-a active, got %+v", p)
+		}
+
+		clock.Advance(31 * time.Second)
+		if p := relay.Heartbeat("room-b", rtc.Participant{UserID: "bob"}); p.UserID != "bob" {
+			t.Fatalf("expected room-b to reclaim expired participant-only room-a, got %+v", p)
+		}
+	})
+}
+
+func TestSSEReconnectLastEventIDPrecedence(t *testing.T) {
+	t.Parallel()
+
+	svc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.RoutePrefix = "/rtc"
+		cfg.AllowUnauthenticatedStream = true
+	})
+	defer svc.Close()
+
+	env := newTestEnv(nil)
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{svc},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	for i := 1; i <= 4; i++ {
+		if _, err := svc.Relay.SendSignal("room-reconn", rtc.Signal{
+			FromID:  "alice",
+			ToID:    "bob",
+			Kind:    rtc.SignalICE,
+			Payload: json.RawMessage(fmt.Sprintf(`{"n":%d}`, i)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := httptest.NewServer(app)
+	defer srv.Close()
+
+	// Reconnect using original ?afterSeq=1 URL with Last-Event-ID: 3 -> must receive only seq 4.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/rtc/rooms/room-reconn/stream?userId=bob&afterSeq=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Last-Event-ID", "3")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := make(chan string, 32)
+	go func() {
+		defer close(lines)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+	waitForLine(t, lines, func(l string) bool {
+		if strings.Contains(l, `"n":1`) || strings.Contains(l, `"n":2`) || strings.Contains(l, `"n":3`) {
+			t.Errorf("replayed already-delivered event despite Last-Event-ID=3: %s", l)
+		}
+		return strings.HasPrefix(l, "data:") && strings.Contains(l, `"n":4`)
+	}, "seq 4 after reconnect")
+	cancel()
+	drainClosed(t, lines, 500*time.Millisecond)
+
+	// Invalid Last-Event-ID falls back to ?afterSeq=3 -> receives seq 4.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	req2, err := http.NewRequestWithContext(ctx2, http.MethodGet, srv.URL+"/api/rtc/rooms/room-reconn/stream?userId=bob&afterSeq=3", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Last-Event-ID", "not-a-number")
+	resp2, err := srv.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	lines2 := make(chan string, 32)
+	go func() {
+		defer close(lines2)
+		sc := bufio.NewScanner(resp2.Body)
+		for sc.Scan() {
+			lines2 <- sc.Text()
+		}
+	}()
+	waitForLine(t, lines2, func(l string) bool {
+		if strings.Contains(l, `"n":1`) || strings.Contains(l, `"n":2`) || strings.Contains(l, `"n":3`) {
+			t.Errorf("unexpected replay with invalid Last-Event-ID and afterSeq=3: %s", l)
+		}
+		return strings.HasPrefix(l, "data:") && strings.Contains(l, `"n":4`)
+	}, "seq 4 via query fallback")
+	cancel2()
+	drainClosed(t, lines2, 500*time.Millisecond)
+}
+
+func TestSubscribeErrorHandlingHTTPAndLaravel(t *testing.T) {
+	t.Parallel()
+
+	svc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.Relay.MaxRooms = 1
+		cfg.Relay.MaxSubscribersPerRoom = 1
+		cfg.RoutePrefix = "/rtc"
+		cfg.AllowUnauthenticatedStream = true
+	})
+	defer svc.Close()
+
+	env := newTestEnv(nil)
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{svc},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	// Invalid arguments via TrySubscribe and ServeSSE.
+	if _, err := svc.Relay.TrySubscribe("", "bob", 0); !errors.Is(err, rtc.ErrRoomRequired) {
+		t.Fatalf("empty room err = %v, want ErrRoomRequired", err)
+	}
+	if _, err := svc.Relay.TrySubscribe("r1", "", 0); !errors.Is(err, rtc.ErrUserRequired) {
+		t.Fatalf("empty user err = %v, want ErrUserRequired", err)
+	}
+	recBad := httptest.NewRecorder()
+	svc.Relay.ServeSSE(recBad, httptest.NewRequest(http.MethodGet, "/", nil), "", "bob", 0)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("ServeSSE empty room status = %d, want 400", recBad.Code)
+	}
+
+	// Occupy the single room & subscriber slot.
+	sub1, err := svc.Relay.TrySubscribe("room-1", "alice", 0)
+	if err != nil {
+		t.Fatalf("TrySubscribe room-1: %v", err)
+	}
+
+	// Exhausted subscriber limit -> 429 on both ServeSSE and Laravel Stream.
+	recSubLimit := httptest.NewRecorder()
+	svc.Relay.ServeSSE(recSubLimit, httptest.NewRequest(http.MethodGet, "/", nil), "room-1", "bob", 0)
+	if recSubLimit.Code != http.StatusTooManyRequests {
+		t.Fatalf("ServeSSE subscriber limit status = %d, want 429", recSubLimit.Code)
+	}
+	recLaravelSubLimit := httptest.NewRecorder()
+	app.ServeHTTP(recLaravelSubLimit, httptest.NewRequest(http.MethodGet, "/api/rtc/rooms/room-1/stream?userId=bob", nil))
+	if recLaravelSubLimit.Code != http.StatusTooManyRequests {
+		t.Fatalf("Laravel Stream subscriber limit status = %d, want 429", recLaravelSubLimit.Code)
+	}
+
+	// Exhausted room limit -> 429 on both ServeSSE and Laravel Stream.
+	recRoomLimit := httptest.NewRecorder()
+	svc.Relay.ServeSSE(recRoomLimit, httptest.NewRequest(http.MethodGet, "/", nil), "room-2", "bob", 0)
+	if recRoomLimit.Code != http.StatusTooManyRequests {
+		t.Fatalf("ServeSSE room limit status = %d, want 429", recRoomLimit.Code)
+	}
+	recLaravelRoomLimit := httptest.NewRecorder()
+	app.ServeHTTP(recLaravelRoomLimit, httptest.NewRequest(http.MethodGet, "/api/rtc/rooms/room-2/stream?userId=bob", nil))
+	if recLaravelRoomLimit.Code != http.StatusTooManyRequests {
+		t.Fatalf("Laravel Stream room limit status = %d, want 429", recLaravelRoomLimit.Code)
+	}
+
+	// Verify failed admissions did not leave stray rooms or subscribers behind.
+	sub1.Close()
+	if svc.Relay.RoomCount() != 0 {
+		t.Fatalf("RoomCount after closing sub1 = %d, want 0", svc.Relay.RoomCount())
+	}
+
+	// Closed relay -> 503 on both ServeSSE and Laravel Stream.
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recClosed := httptest.NewRecorder()
+	svc.Relay.ServeSSE(recClosed, httptest.NewRequest(http.MethodGet, "/", nil), "room-1", "alice", 0)
+	if recClosed.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ServeSSE closed status = %d, want 503", recClosed.Code)
+	}
+	recLaravelClosed := httptest.NewRecorder()
+	app.ServeHTTP(recLaravelClosed, httptest.NewRequest(http.MethodGet, "/api/rtc/rooms/room-1/stream?userId=alice", nil))
+	if recLaravelClosed.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Laravel Stream closed status = %d, want 503", recLaravelClosed.Code)
+	}
+}
+
+func TestStandaloneRelayInvalidConfigValidationAndNoPanic(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		fn   func(*rtc.RelayConfig)
+	}{
+		{"negative MaxSignalsPerRoom", func(c *rtc.RelayConfig) { c.MaxSignalsPerRoom = -1 }},
+		{"negative SignalTTL", func(c *rtc.RelayConfig) { c.SignalTTL = -time.Second }},
+		{"negative ParticipantTTL", func(c *rtc.RelayConfig) { c.ParticipantTTL = -time.Second }},
+		{"negative KeepAlive", func(c *rtc.RelayConfig) { c.KeepAlive = -time.Second }},
+		{"negative SubscriberBuffer", func(c *rtc.RelayConfig) { c.SubscriberBuffer = -4 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if r, err := rtc.TryNewRelay(func(c *rtc.RelayConfig) {
+				c.EvictInterval = -1
+				tc.fn(c)
+			}); err == nil {
+				r.Close()
+				t.Fatalf("TryNewRelay unexpectedly succeeded for %s", tc.name)
+			}
+
+			// Standalone NewRelay must not panic on SendSignal / Subscribe / Heartbeat.
+			r := rtc.NewRelay(func(c *rtc.RelayConfig) {
+				c.EvictInterval = -1
+				tc.fn(c)
+			})
+			defer r.Close()
+			if _, err := r.SendSignal("room-1", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer}); err != nil {
+				t.Fatalf("SendSignal with sanitized config failed: %v", err)
+			}
+			sub, err := r.TrySubscribe("room-1", "bob", 0)
+			if err != nil {
+				t.Fatalf("TrySubscribe with sanitized config failed: %v", err)
+			}
+			sub.Close()
+		})
+	}
+}
+
+func TestSendSignalRejectsInvalidJSONAndExpiredTimestamp(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+		cfg.SignalTTL = time.Minute
+		cfg.EvictInterval = -1
+		cfg.Now = clock.Now
+	})
+	defer relay.Close()
+
+	sub, err := relay.TrySubscribe("room-val", "bob", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	// Malformed JSON payload rejected without consuming seq or notifying subscriber.
+	if _, err := relay.SendSignal("room-val", rtc.Signal{
+		FromID:  "alice",
+		ToID:    "bob",
+		Kind:    rtc.SignalOffer,
+		Payload: json.RawMessage(`{"broken":`),
+	}); !errors.Is(err, rtc.ErrInvalidPayload) {
+		t.Fatalf("malformed JSON err = %v, want ErrInvalidPayload", err)
+	}
+
+	// Expired CreatedAt rejected without storing or delivering.
+	if _, err := relay.SendSignal("room-val", rtc.Signal{
+		FromID:    "alice",
+		ToID:      "bob",
+		Kind:      rtc.SignalOffer,
+		CreatedAt: clock.Now().Add(-61 * time.Second),
+	}); !errors.Is(err, rtc.ErrSignalExpired) {
+		t.Fatalf("expired signal err = %v, want ErrSignalExpired", err)
+	}
+
+	if polled := relay.PollSignals("room-val", "bob", 0); len(polled) != 0 {
+		t.Fatalf("expected 0 polled signals, got %+v", polled)
+	}
+	select {
+	case sig := <-sub.Signals():
+		t.Fatalf("unexpected live signal delivered: %+v", sig)
+	default:
+	}
+
+	// Next valid signal gets seq 1.
+	sig, err := relay.SendSignal("room-val", rtc.Signal{
+		FromID:  "alice",
+		ToID:    "bob",
+		Kind:    rtc.SignalOffer,
+		Payload: json.RawMessage(`{"ok":true}`),
+	})
+	if err != nil || sig.Seq != 1 {
+		t.Fatalf("valid signal = (%+v, %v), want seq 1", sig, err)
+	}
+}
+
+func TestHeartbeatRefreshesLastSeenAndPreservesJoinedAt(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+		cfg.ParticipantTTL = 30 * time.Second
+		cfg.EvictInterval = -1
+		cfg.Now = clock.Now
+	})
+	defer relay.Close()
+
+	p := relay.Heartbeat("room-hb", rtc.Participant{UserID: "alice", Name: "Alice"})
+	joinedAt := p.JoinedAt
+
+	// Repeatedly resubmit the previously returned Participant unchanged across multiple TTL intervals.
+	for i := 1; i <= 4; i++ {
+		clock.Advance(20 * time.Second)
+		p = relay.Heartbeat("room-hb", p)
+		if !p.LastSeenAt.Equal(clock.Now()) {
+			t.Fatalf("step %d: LastSeenAt = %v, want %v", i, p.LastSeenAt, clock.Now())
+		}
+		if !p.JoinedAt.Equal(joinedAt) {
+			t.Fatalf("step %d: JoinedAt mutated to %v, want %v", i, p.JoinedAt, joinedAt)
+		}
+		if relay.ParticipantCount("room-hb") != 1 {
+			t.Fatalf("step %d: participant unexpectedly expired", i)
+		}
+	}
+
+	// Passing an explicit past JoinedAt must not overwrite the active participant's JoinedAt.
+	clock.Advance(10 * time.Second)
+	p2 := relay.Heartbeat("room-hb", rtc.Participant{
+		UserID:   "alice",
+		JoinedAt: joinedAt.Add(-time.Hour),
+	})
+	if !p2.JoinedAt.Equal(joinedAt) {
+		t.Fatalf("past JoinedAt overwrote active JoinedAt: got %v, want %v", p2.JoinedAt, joinedAt)
+	}
+}
+
+func TestParticipantMetaOverlappingSlicesAndCycles(t *testing.T) {
+	t.Parallel()
+
+	relay := rtc.NewRelay(func(cfg *rtc.RelayConfig) {
+		cfg.EvictInterval = -1
+	})
+	defer relay.Close()
+
+	baseInts := []int{1, 2, 3}
+	baseAny := []any{"a", "b", "c"}
+	cyclic := map[string]any{"name": "loop"}
+	cyclic["self"] = cyclic
+
+	relay.Heartbeat("room-meta", rtc.Participant{
+		UserID: "alice",
+		Meta: map[string]any{
+			"shortInts": baseInts[:1],
+			"fullInts":  baseInts[:3],
+			"shortAny":  baseAny[:1],
+			"fullAny":   baseAny[:3],
+			"cyclic":    cyclic,
+		},
+	})
+
+	// Mutate caller's backing arrays after Heartbeat.
+	baseInts[0] = 99
+	baseAny[0] = "mutated"
+
+	roster := relay.Participants("room-meta")
+	if len(roster) != 1 {
+		t.Fatalf("roster len = %d, want 1", len(roster))
+	}
+	meta := roster[0].Meta
+	shortInts := meta["shortInts"].([]int)
+	fullInts := meta["fullInts"].([]int)
+	if len(shortInts) != 1 || shortInts[0] != 1 {
+		t.Fatalf("shortInts = %v, want [1]", shortInts)
+	}
+	if len(fullInts) != 3 || fullInts[0] != 1 || fullInts[1] != 2 || fullInts[2] != 3 {
+		t.Fatalf("fullInts = %v, want [1 2 3]", fullInts)
+	}
+	shortAny := meta["shortAny"].([]any)
+	fullAny := meta["fullAny"].([]any)
+	if len(shortAny) != 1 || shortAny[0] != "a" {
+		t.Fatalf("shortAny = %v, want [a]", shortAny)
+	}
+	if len(fullAny) != 3 || fullAny[0] != "a" || fullAny[1] != "b" || fullAny[2] != "c" {
+		t.Fatalf("fullAny = %v, want [a b c]", fullAny)
+	}
+}
+
+func TestTURNCacheInvalidationAndReconfigureDuringInFlightFetch(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"invalidate", "reconfigure-disable-cache"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var calls atomic.Int32
+
+			cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(started)
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"iceServers":[{"urls":["turn:turn.cloudflare.com:3478"],"username":"u-%d","credential":"p"}]}`, n)
+			}))
+			defer cfMock.Close()
+
+			clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+			client := rtc.NewTURNClient(rtc.TURNConfig{
+				TokenID:    "tok",
+				APIToken:   "sec",
+				BaseURL:    cfMock.URL,
+				TTLSeconds: 3600,
+				CacheTTL:   time.Minute,
+				Now:        clock.Now,
+			})
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := client.GenerateICEServers(context.Background())
+				errCh <- err
+			}()
+
+			<-started
+			if mode == "invalidate" {
+				client.InvalidateCache()
+			} else {
+				client.Reconfigure(rtc.TURNConfig{
+					TokenID:    "tok",
+					APIToken:   "sec",
+					BaseURL:    cfMock.URL,
+					TTLSeconds: 3600,
+					CacheTTL:   -1,
+					Now:        clock.Now,
+				})
+			}
+			close(release)
+			if err := <-errCh; err != nil {
+				t.Fatalf("first fetch failed: %v", err)
+			}
+
+			res2, err := client.GenerateICEServers(context.Background())
+			if err != nil {
+				t.Fatalf("second fetch failed: %v", err)
+			}
+			if calls.Load() != 2 || res2.ICEServers[0].Username != "u-2" {
+				t.Fatalf("stale response was cached after %s: calls=%d user=%s", mode, calls.Load(), res2.ICEServers[0].Username)
+			}
+		})
+	}
+}
+
+type countingRoundTripper struct {
+	base  http.RoundTripper
+	count atomic.Int32
+}
+
+func (c *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.count.Add(1)
+	return c.base.RoundTrip(req)
+}
+
+func TestTURNReconfigureRestoresDefaultHTTPClient(t *testing.T) {
+	t.Parallel()
+
+	cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"iceServers":[{"urls":["turn:turn.cloudflare.com:3478"],"username":"u","credential":"p"}]}`))
+	}))
+	defer cfMock.Close()
+
+	rt := &countingRoundTripper{base: http.DefaultTransport}
+	client := rtc.NewTURNClient(rtc.TURNConfig{
+		TokenID:    "tok",
+		APIToken:   "sec",
+		BaseURL:    cfMock.URL,
+		CacheTTL:   -1,
+		HTTPClient: &http.Client{Transport: rt},
+	})
+
+	if _, err := client.GenerateICEServers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rt.count.Load() != 1 {
+		t.Fatalf("custom transport count = %d, want 1", rt.count.Load())
+	}
+
+	client.Reconfigure(rtc.TURNConfig{
+		TokenID:    "tok",
+		APIToken:   "sec",
+		BaseURL:    cfMock.URL,
+		CacheTTL:   -1,
+		HTTPClient: nil, // must restore default client
+	})
+	if _, err := client.GenerateICEServers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rt.count.Load() != 1 {
+		t.Fatalf("custom transport was still invoked after Reconfigure(HTTPClient: nil): count = %d", rt.count.Load())
+	}
+}
+
+func TestTURNFallbackDoesNotSwallowContextCancellation(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var return502 atomic.Bool
+	cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if return502.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer cfMock.Close()
+	defer close(unblock)
+
+	client := rtc.NewTURNClient(rtc.TURNConfig{
+		TokenID:         "tok",
+		APIToken:        "sec",
+		BaseURL:         cfMock.URL,
+		FallbackOnError: true,
+		CacheTTL:        -1,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.GenerateICEServers(ctx)
+		errCh <- err
+	}()
+	<-started
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled request with FallbackOnError got %v, want context.Canceled", err)
+	}
+
+	// Genuine upstream 502 still produces fallback.
+	return502.Store(true)
+	res, err := client.GenerateICEServers(context.Background())
+	if err != nil || res.Source != "fallback" {
+		t.Fatalf("502 with FallbackOnError got (%+v, %v), want fallback", res, err)
+	}
+}
+
+func TestTURNMalformedICEServerResponsesRejectedAndNotCached(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"empty array", `{"iceServers":[]}`},
+		{"empty object in array", `{"iceServers":[{}]}`},
+		{"null in array", `{"iceServers":[null]}`},
+		{"empty urls array", `{"iceServers":[{"urls":[]}]}`},
+		{"empty string url", `{"iceServers":[{"urls":[""]}]}`},
+		{"whitespace url", `{"iceServers":[{"urls":["   "]}]}`},
+		{"mixed valid and invalid", `{"iceServers":[{"urls":["stun:stun.cloudflare.com:3478"]},{"urls":[]}]}`},
+		{"single object missing urls", `{"iceServers":{"username":"u"}}`},
+		{"single object empty url", `{"iceServers":{"urls":"   "}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var valid atomic.Bool
+			cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if valid.Load() {
+					_, _ = w.Write([]byte(`{"iceServers":[{"urls":["stun:stun.cloudflare.com:3478"]}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer cfMock.Close()
+
+			client := rtc.NewTURNClient(rtc.TURNConfig{
+				TokenID:  "tok",
+				APIToken: "sec",
+				BaseURL:  cfMock.URL,
+				CacheTTL: time.Minute,
+			})
+			if res, err := client.GenerateICEServers(context.Background()); err == nil {
+				t.Fatalf("expected error for %s, got %+v", tc.name, res)
+			}
+			// Verify invalid response was not cached.
+			valid.Store(true)
+			res, err := client.GenerateICEServers(context.Background())
+			if err != nil || res.Source != "cloudflare" {
+				t.Fatalf("subsequent valid fetch failed after %s: (%+v, %v)", tc.name, res, err)
+			}
+		})
+	}
+}
+
+func TestTURNSlowResponseAlreadyExpiredNotReturned(t *testing.T) {
+	t.Parallel()
+
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clock.Advance(2 * time.Second)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"iceServers":[{"urls":["turn:turn.cloudflare.com:3478"],"username":"u","credential":"p"}]}`))
+	}))
+	defer cfMock.Close()
+
+	client := rtc.NewTURNClient(rtc.TURNConfig{
+		TokenID:    "tok",
+		APIToken:   "sec",
+		BaseURL:    cfMock.URL,
+		TTLSeconds: 1,
+		Now:        clock.Now,
+	})
+	if res, err := client.GenerateICEServers(context.Background()); !errors.Is(err, rtc.ErrTURNResponseExpired) {
+		t.Fatalf("slow expired response got (%+v, %v), want ErrTURNResponseExpired", res, err)
+	}
+
+	// With FallbackOnError, expired response falls back instead of returning expired credentials.
+	client.Reconfigure(rtc.TURNConfig{
+		TokenID:         "tok",
+		APIToken:        "sec",
+		BaseURL:         cfMock.URL,
+		TTLSeconds:      1,
+		FallbackOnError: true,
+		Now:             clock.Now,
+	})
+	res, err := client.GenerateICEServers(context.Background())
+	if err != nil || res.Source != "fallback" {
+		t.Fatalf("slow expired response with fallback got (%+v, %v), want fallback", res, err)
+	}
+}
+
+func TestRelayReplayCursorResetAfterRestart(t *testing.T) {
+	t.Parallel()
+
+	relay1 := rtc.NewRelay(func(cfg *rtc.RelayConfig) { cfg.EvictInterval = -1 })
+	defer relay1.Close()
+
+	var lastSeq uint64
+	for i := 0; i < 5; i++ {
+		sig, err := relay1.SendSignal("room-r", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalICE})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lastSeq = sig.Seq
+	}
+
+	// Simulate relay process restart with a fresh Relay instance.
+	relay2 := rtc.NewRelay(func(cfg *rtc.RelayConfig) { cfg.EvictInterval = -1 })
+	defer relay2.Close()
+
+	s1, err := relay2.SendSignal("room-r", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalOffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := relay2.SendSignal("room-r", rtc.Signal{FromID: "alice", ToID: "bob", Kind: rtc.SignalICE})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both PollSignals and TrySubscribe reset stale cursor > nextSeq consistently.
+	polled := relay2.PollSignals("room-r", "bob", lastSeq)
+	if len(polled) != 2 || polled[0].Seq != s1.Seq || polled[1].Seq != s2.Seq {
+		t.Fatalf("PollSignals with stale cursor = %+v, want [%d, %d]", polled, s1.Seq, s2.Seq)
+	}
+
+	sub, err := relay2.TrySubscribe("room-r", "bob", lastSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	got1 := <-sub.Signals()
+	got2 := <-sub.Signals()
+	if got1.Seq != s1.Seq || got2.Seq != s2.Seq {
+		t.Fatalf("TrySubscribe backfill with stale cursor = [%d, %d], want [%d, %d]", got1.Seq, got2.Seq, s1.Seq, s2.Seq)
+	}
+
+	// Caught-up cursor (afterSeq == nextSeq) still returns 0 signals.
+	if caughtUp := relay2.PollSignals("room-r", "bob", s2.Seq); len(caughtUp) != 0 {
+		t.Fatalf("caught-up PollSignals = %+v, want empty", caughtUp)
+	}
+}
+
+func TestServiceConfigReturnsDeepCopy(t *testing.T) {
+	t.Parallel()
+
+	svc := rtc.New(func(cfg *rtc.Config) {
+		cfg.Relay.EvictInterval = -1
+		cfg.TURN.FallbackServers = []rtc.ICEServer{
+			{URLs: []string{"stun:stun.cloudflare.com:3478"}, Username: "orig"},
+		}
+	})
+	defer svc.Close()
+
+	cfg1 := svc.Config()
+	cfg1.TURN.FallbackServers[0].URLs[0] = "mutated-url"
+	cfg1.TURN.FallbackServers[0].Username = "mutated-user"
+
+	cfg2 := svc.Config()
+	if cfg2.TURN.FallbackServers[0].URLs[0] != "stun:stun.cloudflare.com:3478" || cfg2.TURN.FallbackServers[0].Username != "orig" {
+		t.Fatalf("Service.Config() returned aliased FallbackServers: %+v", cfg2.TURN.FallbackServers)
+	}
 }
